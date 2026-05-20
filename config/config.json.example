@@ -1,0 +1,13 @@
+{
+    "mqtt": {
+        "broker": "",
+        "username": "",
+        "password": "",
+        "topic": ""
+    },
+    "http": {
+        "listen": "0.0.0.0:8080"
+    },
+    "rooms": {}
+
+}
