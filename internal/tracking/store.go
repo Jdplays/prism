@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const observationTTL = 2 * time.Second
+const observationTTL = 500 * time.Millisecond
 
 type Store struct {
 	mu    sync.RWMutex
