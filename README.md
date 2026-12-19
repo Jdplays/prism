@@ -101,3 +101,7 @@ node --check custom_components/prism/frontend/prism-panel.js
 ```
 
 The frontend is a single vanilla JS web component with a shadow DOM (no build step, no external imports). See `AGENTS.md` for architecture notes.
+
+## License
+
+PRISM is licensed under the [MIT License](LICENSE).

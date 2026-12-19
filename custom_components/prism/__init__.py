@@ -9,11 +9,6 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_setup(hass, config) -> bool:
-    """Set up the PRISM integration (entry-based only)."""
-    return True
-
-
 async def async_setup_entry(hass, entry) -> bool:
     """Set up PRISM from a config entry."""
     # Imported lazily so pure core modules remain importable without HA.
