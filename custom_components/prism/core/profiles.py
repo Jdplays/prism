@@ -144,6 +144,8 @@ def _device_evidence(
         evidence = {
             "address": address,
             "device_name": str(device_record.get("name") or profile_device.get("name") or ""),
+            "identity_type": device_record.get("identity_type"),
+            "current_address": device_record.get("current_address"),
             "main": main,
             "weight": round(weight, 3),
             "rssi": round(rssi, 1),

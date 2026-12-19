@@ -23,7 +23,7 @@ The panel has two tabs:
 - **Map** — live SVG floor plan showing room polygons, radar sensors (with a 650 mm facing line), raw observations, and global targets. Targets show the matched profile name/color when labelled, otherwise a short ID like `G-ABCD`. Hover a target for full details/evidence. A collapsible raw JSON debug view is included.
 - **Settings** — three sections:
   - **Rooms & Sensors** — pick HA Areas as rooms, draw polygon corners by clicking the mm canvas, drag points/sensors, and configure radar sensors (`id`, `entity_prefix`, `target_count` 1–3, `rotation_degrees`, `x`, `y`). Radar prefixes are auto-detected from entities matching `sensor.<prefix>_target_<N>_x`; each sensor shows whether its expected radar entities exist.
-  - **Profiles & BLE devices** — create/rename/delete profiles with a color, view live discovered BLE devices (address, name, scanner Areas, RSSI, seen count, last seen), assign each device to at most one profile, and choose one main device per profile. Scanner → HA Area mapping status and scanner overrides are shown here/general settings.
+  - **Profiles & BLE devices** — create/rename/delete profiles with a color, view live discovered BLE devices (address, name, scanner Areas, RSSI, seen count, last seen), assign each device to at most one profile, and choose one main device per profile. Private BLE Devices resolved through Home Assistant show one stable row with their friendly name and rotating current address. Scanner → HA Area mapping status and scanner overrides are shown here/general settings.
   - **General** — BLE filtering (min RSSI, retention seconds, min seen count), advanced scanner-to-area override JSON map (also editable per scanner in Profiles), and stub MQTT output settings.
 
 ## Data collection
@@ -47,6 +47,19 @@ Devices are stored in memory with address, name, current/best RSSI, per-scanner 
 - `ble_min_seen = 2`
 
 Stale scanner sightings/devices are pruned periodically. Per-address advertisement subscriptions are retained across retention pruning (bounded by a 512-entry LRU cap, with auxiliary retry/LRU maps pruned and bounded) so stationary/returning devices keep updating, and all callbacks are removed on unload.
+
+#### Private BLE Devices (rotating addresses)
+
+Apple Watch/iPhone and similar devices rotate resolvable private BLE addresses, so raw advertisement addresses change every ~15 minutes. PRISM automatically consumes Home Assistant's core **`private_ble_device`** integration when configured:
+
+- It discovers `private_ble_device` config entries (`entry.data["irk"]`) dynamically and uses a stable canonical key `PRIVATE_BLE:<IRK_HEX>`. Mapping refreshes are cached at most every ~5s on the periodic tick, with separate ~1s-throttled on-demand forced refreshes for unmapped advertisements.
+- It locates the entry's HA `device_tracker` entity through the entity/device registries and reads its `current_address` attribute (normalized to 12 uppercase hex characters). When the device is unavailable or has no `current_address`, no address mapping exists until it is visible again.
+- Advertisements from any current address of that device are stored under the canonical key with the friendly name (HA device `name_by_user`, then non-generic entry/device name, then `Private BLE <IRK[:6]>`) and the latest raw address in `current_address`.
+- The profile list shows the friendly name, a **Private BLE Device** badge, and the current raw address, while profile assignments store the canonical key so the assignment persists across address rotation and radar target labels keep working.
+
+To get a clean label, rename the device (or config entry) in Home Assistant under Settings → Devices & Services → Private BLE Device. New entries/renames/removed entries are picked up without reloading PRISM. Non-private BLE devices keep using their advertised address as before.
+
+**Existing raw-MAC profile assignments do not auto-migrate.** If a watch/phone was previously assigned to a profile by its old raw advertised address before Private BLE Device was configured, PRISM keeps that old raw address entry (which will stop seeing advertisements once the address rotates). After enabling Private BLE Device, open **Profiles & BLE devices**, remove/ignore the old raw-address row, and assign the person's profile to the resolved **Private BLE Device** row once; that canonical assignment then persists across address rotations. PRISM also removes duplicate raw-address fallback rows automatically once the canonical identity resolves. Profile cards display the latest resolved HA device name when the Private BLE device is discovered, even if the stored profile name snapshot is older.
 
 ## Tracking core
 
@@ -81,7 +94,7 @@ A 500 ms timer atomically refreshes configured radar snapshots from current `has
 
 ## Limitations
 
-- **BLE private addresses**: phones/watches may rotate resolvable private addresses. PRISM matches devices by advertised address only; IRK resolution / Home Assistant Private BLE Device integration support is not implemented yet (planned for later). If a device uses a stable address (or the device/proxy supplies a stable identity), profile matching works; otherwise reassign the new address or use a main device with a stable address.
+- **BLE private addresses**: devices with rotating resolvable private addresses are supported through Home Assistant's Private BLE Device integration (IRK-based identity resolution as described above). PRISM relies on HA's `device_tracker` entity attributes (`current_address`): an initially unresolved advertisement from a new address may appear as a raw row until the tracker is visible with a valid current address; previously resolved raw addresses and fallback rows are reconciled against bounded per-identity known-address history whenever mapping refreshes. Non-private devices still match by advertised address only.
 - **MQTT output is a stub**: `mqtt_output_enabled` and `mqtt_topic_prefix` are persisted/editable but no MQTT messages are published in v1.
 - **HA version**: requires Home Assistant 2026.10+ for the Bluetooth per-address advertisement callback API.
 - **Authorization**: saving rooms/profiles/settings requires an HA admin user; viewing the panel shows discovered BLE device data to HA users with panel access.

@@ -65,6 +65,88 @@ _BLE_ADV_AUX_CAP = _BLE_ADV_SUBSCRIPTION_CAP * 2
 _BLE_ADV_RETRY_SECONDS = 30.0
 _BLE_RECONCILE_INTERVAL_SECONDS = 30.0
 _MAC_CONNECTION_TYPES = {"mac", "bluetooth"}
+_PRIVATE_BLE_DOMAIN = "private_ble_device"
+_PRIVATE_BLE_IDENTITY_TYPE = "private_ble_device"
+_PRIVATE_BLE_REFRESH_TTL_SECONDS = 5.0
+_PRIVATE_BLE_ONDEMAND_REFRESH_TTL_SECONDS = 1.0
+_PRIVATE_BLE_MAX_ENTRIES = 256
+_PRIVATE_BLE_KNOWN_ADDRESSES_CAP = 16
+_MISSING = object()
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    """Read an attribute or mapping key defensively from HA records."""
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _device_config_entry_ids(device: Any) -> list[str]:
+    """Return device config-entry IDs using the supported singular field.
+
+    HA 2026.10 deprecates ``DeviceEntry.config_entries`` in favor of
+    ``config_entry_id``. Only fall back to the legacy collection when the
+    singular attribute is genuinely absent (older HA / test fakes).
+    """
+    legacy: Any = None
+    if isinstance(device, Mapping):
+        if "config_entry_id" in device:
+            singular = device.get("config_entry_id")
+            return [str(singular)] if singular else []
+        legacy = device.get("config_entries")
+    else:
+        singular = getattr(device, "config_entry_id", _MISSING)
+        if singular is not _MISSING:
+            return [str(singular)] if singular else []
+        legacy = getattr(device, "config_entries", None)
+    if not legacy:
+        return []
+    if isinstance(legacy, bytes):
+        legacy = legacy.decode(errors="ignore")
+    if isinstance(legacy, str):
+        return [legacy] if legacy else []
+    try:
+        return [str(entry_id) for entry_id in legacy if entry_id]
+    except TypeError:
+        return []
+
+
+def _normalize_irk(value: Any) -> str:
+    """Return a 32-char uppercase hex IRK, or an empty string if invalid.
+
+    Accepts optional whitespace, an optional case-insensitive ``irk:`` prefix,
+    and ``:``, ``-``, or whitespace separators. Any other character is rejected.
+    """
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    text = re.sub(r"(?i)^irk\s*:\s*", "", text)
+    cleaned = re.sub(r"[:\-\s]+", "", text)
+    if len(cleaned) == 32 and all(ch in "0123456789ABCDEFabcdef" for ch in cleaned):
+        return cleaned.upper()
+    return ""
+
+
+def _private_ble_key(irk: str) -> str:
+    return f"PRIVATE_BLE:{irk}"
+
+
+def _is_generic_private_ble_name(value: Any) -> bool:
+    if not isinstance(value, str):
+        return True
+    text = value.strip()
+    if not text:
+        return True
+    lower = text.casefold()
+    if lower in {
+        "ble device tracker",
+        "private ble device",
+        "private ble device tracker",
+    }:
+        return True
+    return bool(re.match(r"^private ble device [0-9a-f]{6}$", lower))
 
 
 def _normalize_mac(value: Any) -> str:
@@ -154,9 +236,17 @@ class PrismHub:
         self._ble_service_info_cache: dict[str, Any] = {}
         self._last_ble_reconcile_ts = 0.0
 
+        self._private_ble_identities: dict[str, dict[str, Any]] = {}
+        self._private_ble_address_map: dict[str, str] = {}
+        self._private_ble_known_addresses: dict[str, list[str]] = {}
+        self._private_ble_last_refresh_ts: float | None = None
+        self._private_ble_last_ondemand_refresh_ts: float | None = None
+
     def _invalidate_registry_caches(self) -> None:
         self._areas_cache = None
         self._scanner_lookup_cache = None
+        self._private_ble_last_refresh_ts = None
+        self._private_ble_last_ondemand_refresh_ts = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -431,49 +521,59 @@ class PrismHub:
         entry_areas: dict[str, set[str]] = {}
         try:
             registry = dr.async_get(self.hass)
-            devices = getattr(registry, "devices", None)
-            if devices is None:
-                devices = getattr(registry, "_devices", {})
-            device_iter = devices.values() if hasattr(devices, "values") else devices
-            device_list = sorted(
-                list(device_iter), key=lambda device: str(getattr(device, "id", ""))
-            )
-            for device in device_list:
-                area_id = getattr(device, "area_id", None)
+            if registry is None:
+                raise RuntimeError("device registry unavailable")
+            device_list = [
+                (_field(device, "id") or key, device)
+                for key, device in self._iter_registry_items(
+                    registry, "devices", "_devices"
+                )
+            ]
+            device_list.sort(key=lambda item: str(item[0] or ""))
+            for device_id_key, device in device_list:
+                area_id = _field(device, "area_id")
                 if not area_id:
                     continue
                 area_key = str(area_id)
-                device_id = getattr(device, "id", None)
+                device_id = _field(device, "id") or device_id_key
                 if device_id:
                     _add_unique_mapping(
                         lookup["device_ids"], str(device_id).strip().upper(), area_key
                     )
-                for connection in getattr(device, "connections", ()) or ():
-                    try:
-                        conn_type, value = connection
-                    except (TypeError, ValueError):
-                        continue
-                    if str(conn_type).strip().lower() not in _MAC_CONNECTION_TYPES:
-                        continue
-                    mac = _normalize_mac(value)
-                    if mac:
-                        _add_unique_mapping(lookup["mac"], mac, area_key)
-                for identifier in getattr(device, "identifiers", ()) or ():
-                    try:
-                        _domain, value = identifier
-                    except (TypeError, ValueError):
-                        continue
-                    text = str(value).strip().upper()
-                    if text:
-                        _add_unique_mapping(lookup["identifiers"], text, area_key)
+                connections = _field(device, "connections") or ()
+                try:
+                    for connection in connections:
+                        try:
+                            conn_type, value = connection
+                        except (TypeError, ValueError):
+                            continue
+                        if str(conn_type).strip().lower() not in _MAC_CONNECTION_TYPES:
+                            continue
                         mac = _normalize_mac(value)
                         if mac:
                             _add_unique_mapping(lookup["mac"], mac, area_key)
-                for entry_id in getattr(device, "config_entries", ()) or ():
+                except TypeError:
+                    pass
+                identifiers = _field(device, "identifiers") or ()
+                try:
+                    for identifier in identifiers:
+                        try:
+                            _domain, value = identifier
+                        except (TypeError, ValueError):
+                            continue
+                        text = str(value).strip().upper()
+                        if text:
+                            _add_unique_mapping(lookup["identifiers"], text, area_key)
+                            mac = _normalize_mac(value)
+                            if mac:
+                                _add_unique_mapping(lookup["mac"], mac, area_key)
+                except TypeError:
+                    pass
+                for entry_id in _device_config_entry_ids(device):
                     if entry_id:
-                        entry_areas.setdefault(str(entry_id).upper(), set()).add(
-                            area_key
-                        )
+                        entry_areas.setdefault(
+                            entry_id.strip().upper(), set()
+                        ).add(area_key)
         except Exception as err:  # pragma: no cover - defensive
             _LOGGER.debug("Could not read device registry scanner mapping: %s", err)
 
@@ -516,6 +616,454 @@ class PrismHub:
         return ""
 
     # ------------------------------------------------------------------
+    # Home Assistant Private BLE Device identity resolution
+    # ------------------------------------------------------------------
+    def _clear_private_ble_cache(self) -> None:
+        self._private_ble_identities = {}
+        self._private_ble_address_map = {}
+        self._private_ble_known_addresses = {}
+        self._private_ble_last_refresh_ts = None
+        self._private_ble_last_ondemand_refresh_ts = None
+
+    def _remember_private_ble_address(self, key: str, address: Any) -> None:
+        """Track recent raw addresses observed for a canonical identity."""
+        if not key:
+            return
+        mac = _normalize_mac(address)
+        if not mac:
+            return
+        known = self._private_ble_known_addresses.setdefault(key, [])
+        if mac in known:
+            known.remove(mac)
+        known.append(mac)
+        if len(known) > _PRIVATE_BLE_KNOWN_ADDRESSES_CAP:
+            del known[: len(known) - _PRIVATE_BLE_KNOWN_ADDRESSES_CAP]
+
+    def _clear_raw_ble_caches_for_addresses(self, raw_addresses: set[str]) -> None:
+        """Drop raw-address dedupe/service-info cache entries (keep callbacks)."""
+        if not raw_addresses:
+            return
+        for address in list(self._last_ble_ad):
+            if address in raw_addresses or _normalize_mac(address) in raw_addresses:
+                self._last_ble_ad.pop(address, None)
+        for address in list(self._ble_service_info_cache):
+            if address in raw_addresses or _normalize_mac(address) in raw_addresses:
+                self._ble_service_info_cache.pop(address, None)
+
+    def _cleanup_removed_private_ble_identities(
+        self, new_identities: Mapping[str, Any]
+    ) -> None:
+        """Remove canonical/raw-fallback records for deleted private BLE entries."""
+        new_keys = set(new_identities)
+        removed_keys = [
+            key for key in list(self._private_ble_identities) if key not in new_keys
+        ]
+        if not removed_keys:
+            return
+        changed = False
+        raw_addresses: set[str] = set()
+        for key in removed_keys:
+            old_identity = self._private_ble_identities.get(key) or {}
+            raw_addresses.update(self._private_ble_known_addresses.get(key, []))
+            current = old_identity.get("current_address")
+            mac = _normalize_mac(current)
+            if mac:
+                raw_addresses.add(mac)
+            self._private_ble_known_addresses.pop(key, None)
+            self._last_ble_ad.pop(key, None)
+            if self.ble.remove_device(key):
+                changed = True
+        if raw_addresses:
+            for raw_key in list(self.ble.devices):
+                mac = _normalize_mac(raw_key)
+                if mac and mac in raw_addresses:
+                    if self.ble.remove_device(raw_key):
+                        changed = True
+            self._clear_raw_ble_caches_for_addresses(raw_addresses)
+        if changed:
+            self._ble_dirty = True
+
+    def _reconcile_private_ble_raw_records(
+        self, identities: Mapping[str, Mapping[str, Any]] | None = None
+    ) -> bool:
+        """Migrate/remove raw-address fallback records for Private BLE devices."""
+        active_identities = (
+            self._private_ble_identities if identities is None else identities
+        )
+        if not active_identities:
+            return False
+        owners: dict[str, set[str]] = {}
+        for key, identity in active_identities.items():
+            current = _normalize_mac(identity.get("current_address"))
+            if current:
+                owners.setdefault(current, set()).add(key)
+            for mac in self._private_ble_known_addresses.get(key, []):
+                owners.setdefault(mac, set()).add(key)
+        unique_owners = {
+            mac: next(iter(keys))
+            for mac, keys in owners.items()
+            if len(keys) == 1
+        }
+        if not unique_owners:
+            return False
+        changed = False
+        for raw_key in list(self.ble.devices):
+            mac = _normalize_mac(raw_key)
+            if not mac:
+                continue
+            canonical = unique_owners.get(mac)
+            if not canonical or raw_key.upper() == canonical.upper():
+                continue
+            identity = active_identities.get(canonical)
+            if identity is None:
+                continue
+            if self.ble.migrate_device(
+                raw_key,
+                canonical,
+                name=identity.get("name"),
+                current_address=identity.get("current_address") or mac,
+                identity_type=_PRIVATE_BLE_IDENTITY_TYPE,
+            ):
+                changed = True
+                self._clear_raw_ble_caches_for_addresses({mac})
+        if changed:
+            self._ble_dirty = True
+        return changed
+
+    def _iter_registry_items(self, registry: Any, *attrs: str):
+        """Yield ``(key, value)`` registry entries without deprecated probes.
+
+        HA 2026.10 registry views are iterable but not ``Mapping``; probing
+        ``.items``/``.values`` triggers deprecation reporting. Mapping fakes
+        (tests/older HA) use ``items()``; other iterables are walked directly
+        and keys derived from the entry itself.
+        """
+        if registry is None:
+            return
+        for attr in attrs:
+            container = getattr(registry, attr, None)
+            if container is None:
+                continue
+            if isinstance(container, Mapping):
+                for key, value in container.items():
+                    yield key, value
+                return
+            try:
+                iterator = iter(container)
+            except TypeError:
+                continue
+            for value in iterator:
+                key = _field(value, "id") or _field(value, "entity_id")
+                yield key, value
+            return
+
+    def _registry_items(self, registry: Any, *attrs: str) -> list[tuple[Any, Any]]:
+        return list(self._iter_registry_items(registry, *attrs))
+
+    def _private_ble_registry_entries(self) -> list[Any] | None:
+        """Return private BLE entries, or None when the API result is unreliable.
+
+        An authoritative empty list means no entries are configured; API
+        failures/missing APIs/malformed results return None so callers do not
+        mistake a transient error for removal of every entry.
+        """
+        config_entries = getattr(self.hass, "config_entries", None)
+        async_entries = (
+            getattr(config_entries, "async_entries", None)
+            if config_entries is not None
+            else None
+        )
+        if not callable(async_entries):
+            return None
+        try:
+            entries = async_entries(_PRIVATE_BLE_DOMAIN)
+        except TypeError:
+            try:
+                entries = async_entries(domain=_PRIVATE_BLE_DOMAIN)
+            except Exception as err:
+                _LOGGER.debug("Could not read private BLE entries: %s", err)
+                return None
+        except Exception as err:
+            _LOGGER.debug("Could not read private BLE entries: %s", err)
+            return None
+        if entries is None or isinstance(entries, (str, bytes, Mapping)):
+            return None
+        try:
+            result = list(entries)
+        except Exception:
+            return None
+        result.sort(key=lambda entry: str(_field(entry, "entry_id") or ""))
+        return result[:_PRIVATE_BLE_MAX_ENTRIES]
+
+    def _private_ble_state_address(self, entity_id: str | None) -> str | None:
+        if not isinstance(entity_id, str) or not entity_id:
+            return None
+        try:
+            state = self.hass.states.get(entity_id)
+        except Exception:  # pragma: no cover - defensive
+            return None
+        if state is None:
+            return None
+        state_value = _field(state, "state")
+        if isinstance(state_value, str) and state_value.strip().lower() in {
+            "unavailable",
+            "unknown",
+            "",
+        }:
+            return None
+        attributes = _field(state, "attributes")
+        if not isinstance(attributes, Mapping):
+            return None
+        return _normalize_mac(attributes.get("current_address")) or None
+
+    def _private_ble_name(
+        self, entry: Any, device: Any, irk: str
+    ) -> str:
+        name_by_user = _field(device, "name_by_user")
+        if isinstance(name_by_user, str) and name_by_user.strip():
+            return name_by_user.strip()
+        title = _field(entry, "title")
+        if isinstance(title, str) and title.strip() and not _is_generic_private_ble_name(title):
+            return title.strip()
+        device_name = _field(device, "name")
+        if (
+            isinstance(device_name, str)
+            and device_name.strip()
+            and not _is_generic_private_ble_name(device_name)
+        ):
+            return device_name.strip()
+        return f"Private BLE {irk[:6]}"
+
+    def _refresh_private_ble_map(
+        self, now: float | None = None, *, force: bool = False
+    ) -> None:
+        """Rebuild raw-address -> canonical Private BLE identity mapping.
+
+        Cached for a short TTL so advertisement bursts do not repeatedly read
+        the config/device/entity registries. Also propagates identity name and
+        current-address changes to already stored BLE device records and
+        reconciles raw-address fallback records.
+        """
+        now_ts = time.time() if now is None else now
+        last = self._private_ble_last_refresh_ts
+        if (
+            not force
+            and last is not None
+            and now_ts - last < _PRIVATE_BLE_REFRESH_TTL_SECONDS
+        ):
+            return
+        self._private_ble_last_refresh_ts = now_ts
+        if not force and self._bluetooth is None and not self._ble_available:
+            return
+
+        entries = self._private_ble_registry_entries()
+        if entries is None:
+            # Transient config-entry API failure: keep existing identities,
+            # records, and mappings untouched until a later refresh succeeds.
+            return
+        valid_entries: list[tuple[Any, str]] = []
+        seen_irks: set[str] = set()
+        for entry in entries:
+            data = _field(entry, "data") or {}
+            if not isinstance(data, Mapping):
+                continue
+            irk = _normalize_irk(data.get("irk"))
+            if not irk or irk in seen_irks:
+                continue
+            seen_irks.add(irk)
+            valid_entries.append((entry, irk))
+            if len(valid_entries) >= _PRIVATE_BLE_MAX_ENTRIES:
+                break
+
+        if not valid_entries:
+            # No configured Private BLE Devices: avoid reading the device and
+            # entity registries entirely, but clean up any removed entries.
+            self._cleanup_removed_private_ble_identities({})
+            self._private_ble_identities = {}
+            self._private_ble_address_map = {}
+            return
+
+        try:
+            entity_registry = er.async_get(self.hass)
+        except Exception as err:  # pragma: no cover - defensive
+            _LOGGER.debug("Could not read entity registry for private BLE: %s", err)
+            return
+        if entity_registry is None:
+            _LOGGER.debug("Entity registry unavailable for private BLE")
+            return
+        try:
+            device_registry = dr.async_get(self.hass)
+        except Exception as err:  # pragma: no cover - defensive
+            _LOGGER.debug("Could not read device registry for private BLE: %s", err)
+            return
+        if device_registry is None:
+            _LOGGER.debug("Device registry unavailable for private BLE")
+            return
+
+        try:
+            device_items: list[tuple[str, Any]] = []
+            for key, device in self._iter_registry_items(
+                device_registry, "devices", "_devices"
+            ):
+                device_id = _field(device, "id") or key
+                device_items.append((str(device_id) if device_id else "", device))
+            device_items.sort(key=lambda item: item[0])
+
+            device_by_irk: dict[str, tuple[str | None, Any]] = {}
+            device_by_entry: dict[str, tuple[str | None, Any]] = {}
+            for device_id, device in device_items:
+                identifiers = _field(device, "identifiers") or ()
+                try:
+                    for identifier in identifiers:
+                        try:
+                            ident_domain, ident_value = identifier
+                        except (TypeError, ValueError):
+                            continue
+                        if str(ident_domain).strip().lower() != _PRIVATE_BLE_DOMAIN:
+                            continue
+                        normalized = _normalize_irk(ident_value)
+                        if normalized:
+                            device_by_irk.setdefault(
+                                normalized, (device_id or None, device)
+                            )
+                except TypeError:
+                    pass
+                for entry_id in _device_config_entry_ids(device):
+                    if entry_id:
+                        device_by_entry.setdefault(
+                            str(entry_id), (device_id or None, device)
+                        )
+
+            entity_by_entry: dict[str, set[str]] = {}
+            entity_by_device: dict[str, set[str]] = {}
+            for mapping_key, record in self._iter_registry_items(
+                entity_registry, "entities", "_entities"
+            ):
+                entity_id = _field(record, "entity_id") or mapping_key
+                if not isinstance(entity_id, str) or not entity_id:
+                    continue
+                domain = _field(record, "domain")
+                if not domain:
+                    domain = entity_id.split(".", 1)[0]
+                if str(domain) != "device_tracker":
+                    continue
+                config_entry_id = _field(record, "config_entry_id")
+                if config_entry_id:
+                    entity_by_entry.setdefault(
+                        str(config_entry_id), set()
+                    ).add(entity_id)
+                device_id = _field(record, "device_id")
+                if device_id:
+                    entity_by_device.setdefault(str(device_id), set()).add(entity_id)
+        except Exception as err:  # pragma: no cover - defensive
+            _LOGGER.debug("Could not read registries for private BLE: %s", err)
+            return
+
+        def _match_device(entry_id: str | None, irk: str) -> tuple[str | None, Any]:
+            matched = device_by_irk.get(irk)
+            if matched is None and entry_id:
+                matched = device_by_entry.get(entry_id)
+            if matched is None:
+                return None, None
+            return matched
+
+        def _match_entity(
+            entry_id: str | None, device_id: str | None
+        ) -> tuple[str | None, str | None]:
+            preferred = (
+                entity_by_entry.get(str(entry_id), set()) if entry_id else set()
+            )
+            secondary = (
+                entity_by_device.get(str(device_id), set()) if device_id else set()
+            )
+            candidates = sorted(preferred) + sorted(secondary - preferred)
+            if not candidates:
+                return None, None
+            first_address: str | None = None
+            for entity_id in candidates:
+                address = self._private_ble_state_address(entity_id)
+                if entity_id == candidates[0]:
+                    first_address = address
+                if address:
+                    return entity_id, address
+            return candidates[0], first_address
+
+        identities: dict[str, dict[str, Any]] = {}
+        address_candidates: dict[str, set[str]] = {}
+        for entry, irk in valid_entries:
+            key = _private_ble_key(irk)
+            if key in identities:
+                continue
+            entry_id_raw = _field(entry, "entry_id")
+            entry_id = str(entry_id_raw) if entry_id_raw else None
+            device_id, device = _match_device(entry_id, irk)
+            entity_id, current_address = _match_entity(entry_id, device_id)
+            identity = {
+                "key": key,
+                "name": self._private_ble_name(entry, device, irk),
+                "irk": irk,
+                "entity_id": entity_id,
+                "current_address": current_address,
+            }
+            identities[key] = identity
+            if current_address:
+                self._remember_private_ble_address(key, current_address)
+                address_candidates.setdefault(current_address, set()).add(key)
+
+        address_map = {
+            address: next(iter(keys))
+            for address, keys in address_candidates.items()
+            if len(keys) == 1
+        }
+
+        for key, identity in identities.items():
+            changed = self.ble.update_identity(
+                key,
+                name=identity.get("name"),
+                current_address=identity.get("current_address"),
+                identity_type=_PRIVATE_BLE_IDENTITY_TYPE,
+            )
+            if changed:
+                self._ble_dirty = True
+
+        self._cleanup_removed_private_ble_identities(identities)
+        self._private_ble_identities = identities
+        self._private_ble_address_map = address_map
+        self._reconcile_private_ble_raw_records(identities)
+
+    def _resolve_private_ble_identity(
+        self, address: str, now: float | None = None
+    ) -> dict[str, Any] | None:
+        mac = _normalize_mac(address)
+        if not mac:
+            return None
+        now_ts = time.time() if now is None else now
+        refreshed_by_ttl = False
+        last = self._private_ble_last_refresh_ts
+        if last is None or now_ts - last >= _PRIVATE_BLE_REFRESH_TTL_SECONDS:
+            self._refresh_private_ble_map(now_ts)
+            refreshed_by_ttl = True
+        key = self._private_ble_address_map.get(mac)
+        if key:
+            return self._private_ble_identities.get(key)
+        # Unmapped advertisement (for example a newly rotated private address):
+        # allow a throttled forced refresh so new/rotated identities resolve
+        # without waiting for the next periodic tick or full TTL.
+        last_ondemand = self._private_ble_last_ondemand_refresh_ts
+        if not refreshed_by_ttl and (
+            last_ondemand is None
+            or now_ts - last_ondemand >= _PRIVATE_BLE_ONDEMAND_REFRESH_TTL_SECONDS
+        ):
+            self._private_ble_last_ondemand_refresh_ts = now_ts
+            self._refresh_private_ble_map(now_ts, force=True)
+            key = self._private_ble_address_map.get(mac)
+            if key:
+                return self._private_ble_identities.get(key)
+        if self._private_ble_last_ondemand_refresh_ts is None:
+            self._private_ble_last_ondemand_refresh_ts = now_ts
+        return None
+
+    # ------------------------------------------------------------------
     # BLE ingest (Home Assistant Bluetooth)
     # ------------------------------------------------------------------
     def _setup_bluetooth(self) -> None:
@@ -545,6 +1093,10 @@ class PrismHub:
             )
             self._ble_available = True
             self._ble_error = None
+            # Refresh Private BLE identities only once BLE is confirmed active,
+            # before startup/known-device reconcile so initial advertisements
+            # resolve to canonical identities immediately.
+            self._refresh_private_ble_map(time.time(), force=True)
             self._reconcile_known_ble_devices()
             self._last_ble_reconcile_ts = time.time()
             _LOGGER.debug("PRISM subscribed to Home Assistant Bluetooth advertisements")
@@ -590,9 +1142,27 @@ class PrismHub:
         self._ble_available = False
         self._ble_error = None
         self._bluetooth = None
+        self._clear_private_ble_cache()
 
     def _prune_ble_adv_aux_maps(self, now: float) -> None:
-        """Drop stale/bounded BLE retry and last-used bookkeeping entries."""
+        """Drop stale/bounded BLE retry, last-used, and dedupe bookkeeping."""
+        # Dedupe entries are only useful within the short dedupe window; bound
+        # and age them directly alongside the other auxiliary maps.
+        self._last_ble_ad = {
+            address: entry
+            for address, entry in self._last_ble_ad.items()
+            if isinstance(entry, tuple)
+            and len(entry) == 2
+            and (now - entry[1]) < _BLE_ADV_DEDUPE_SECONDS
+        }
+        if len(self._last_ble_ad) > _BLE_ADV_AUX_CAP:
+            kept_dedupe = sorted(
+                self._last_ble_ad.items(),
+                key=lambda item: item[1][1],
+                reverse=True,
+            )[:_BLE_ADV_AUX_CAP]
+            self._last_ble_ad = dict(kept_dedupe)
+
         self._ble_adv_retry_after = {
             address: retry_at
             for address, retry_at in self._ble_adv_retry_after.items()
@@ -800,7 +1370,6 @@ class PrismHub:
             and now - previous[1] < _BLE_ADV_DEDUPE_SECONDS
         ):
             return
-        self._last_ble_ad[address_key] = (signature, now)
         self._ble_adv_last_used[address_key] = now
         if (
             len(self._ble_adv_last_used) > _BLE_ADV_AUX_CAP
@@ -808,7 +1377,38 @@ class PrismHub:
         ):
             self._prune_ble_adv_aux_maps(now)
 
-        if self.ble.record(address_key, name, rssi, source, now):
+        store_address = address_key
+        store_name = name
+        current_address: str | None = None
+        identity_type: str | None = None
+        identity = self._resolve_private_ble_identity(address_key, now)
+        if identity is not None:
+            store_address = str(identity.get("key") or address_key)
+            identity_name = identity.get("name")
+            if isinstance(identity_name, str) and identity_name.strip():
+                store_name = identity_name.strip()
+            raw_mac = _normalize_mac(address_key)
+            current_address = raw_mac or identity.get("current_address")
+            identity_type = _PRIVATE_BLE_IDENTITY_TYPE
+            if raw_mac:
+                self._remember_private_ble_address(store_address, raw_mac)
+            # Migrate/remove any raw-address fallback record before recording
+            # so raw sightings are preserved and duplicates disappear.
+            self._reconcile_private_ble_raw_records()
+
+        # Record dedupe state after reconciliation so the just-seen raw
+        # address is not cleared by stale raw cache cleanup.
+        self._last_ble_ad[address_key] = (signature, now)
+
+        if self.ble.record(
+            store_address,
+            store_name,
+            rssi,
+            source,
+            now,
+            current_address=current_address,
+            identity_type=identity_type,
+        ):
             self._ble_dirty = True
 
     @callback
@@ -984,11 +1584,19 @@ class PrismHub:
             return None
         try:
             registry = dr.async_get(self.hass)
-            device = registry.async_get(device_id)
+            if registry is None:
+                return None
+            async_get = getattr(registry, "async_get", None)
+            device = async_get(device_id) if callable(async_get) else None
             if device is None:
-                devices = getattr(registry, "devices", {})
-                device = devices.get(device_id) if hasattr(devices, "get") else None
-            return getattr(device, "area_id", None) if device is not None else None
+                for key, candidate in self._iter_registry_items(
+                    registry, "devices", "_devices"
+                ):
+                    candidate_id = _field(candidate, "id") or key
+                    if candidate_id and str(candidate_id) == str(device_id):
+                        device = candidate
+                        break
+            return _field(device, "area_id")
         except Exception:  # pragma: no cover - defensive
             return None
 
@@ -996,10 +1604,15 @@ class PrismHub:
         """Detect radar prefixes from entity registry and live states."""
         area_names = self._area_name_map()
         candidates: dict[str, dict[str, Any]] = {}
-        registry_entries: Mapping[str, Any] = {}
+        registry_entries: dict[str, Any] = {}
         try:
             registry = er.async_get(self.hass)
-            registry_entries = getattr(registry, "entities", {}) or {}
+            for key, entry in self._iter_registry_items(
+                registry, "entities", "_entities"
+            ):
+                entity_id = _field(entry, "entity_id") or key
+                if isinstance(entity_id, str) and entity_id:
+                    registry_entries[entity_id] = entry
         except Exception as err:  # pragma: no cover - defensive
             _LOGGER.debug("Could not read entity registry: %s", err)
 
@@ -1027,9 +1640,9 @@ class PrismHub:
             candidate["entities"].add(entity_id)
             if not candidate["area_id"]:
                 entry = registry_entries.get(entity_id)
-                area_id = getattr(entry, "area_id", None) if entry is not None else None
+                area_id = _field(entry, "area_id")
                 if not area_id and entry is not None:
-                    area_id = self._device_area_id(getattr(entry, "device_id", None))
+                    area_id = self._device_area_id(_field(entry, "device_id"))
                 if area_id:
                     candidate["area_id"] = str(area_id)
 
@@ -1221,6 +1834,9 @@ class PrismHub:
                     evidence_descriptors.append(
                         {
                             "address": dev.get("address"),
+                            "device_name": dev.get("device_name"),
+                            "identity_type": dev.get("identity_type"),
+                            "current_address": dev.get("current_address"),
                             "main": bool(dev.get("main")),
                             "area_id": dev.get("area_id"),
                             "scanner_source": dev.get("scanner_source"),
@@ -1308,14 +1924,33 @@ class PrismHub:
         # still clear observations and expire targets.
         self._refresh_all_sensors(now, publish=False)
 
+        self._refresh_private_ble_map(now)
         removed = self.ble.prune(now)
         if removed or self.ble.last_prune_changed:
             self._ble_dirty = True
         # Keep per-address advertisement subscriptions registered across store
         # retention expiry so returning/stationary advertisers keep updating;
         # cap/eviction is handled when registering new addresses.
+        removed_raw_addresses: set[str] = set()
         for address in removed:
             self._last_ble_ad.pop(address, None)
+            mac = _normalize_mac(address)
+            if mac:
+                removed_raw_addresses.add(mac)
+            if address in self._private_ble_identities:
+                # Canonical identity pruned: clean raw-address cache/dedupe
+                # entries for all known raw addresses of this identity.
+                removed_raw_addresses.update(
+                    self._private_ble_known_addresses.get(address, [])
+                )
+                current = self._private_ble_identities[address].get(
+                    "current_address"
+                )
+                current_mac = _normalize_mac(current)
+                if current_mac:
+                    removed_raw_addresses.add(current_mac)
+        if removed_raw_addresses:
+            self._clear_raw_ble_caches_for_addresses(removed_raw_addresses)
         self._reconcile_ble_tick(now)
         self._prune_ble_adv_aux_maps(now)
 

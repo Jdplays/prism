@@ -243,8 +243,10 @@ class FakeStates:
     def __init__(self):
         self._states: dict[str, SimpleNamespace] = {}
 
-    def set(self, entity_id: str, value) -> None:
-        self._states[entity_id] = SimpleNamespace(state=str(value))
+    def set(self, entity_id: str, value, attributes=None) -> None:
+        self._states[entity_id] = SimpleNamespace(
+            state=str(value), attributes=dict(attributes or {})
+        )
 
     def remove(self, entity_id: str) -> None:
         self._states.pop(entity_id, None)
@@ -297,6 +299,7 @@ class FakeHass:
             async_get=lambda device_id: None,
         )
         self._entity_registry = SimpleNamespace(entities={})
+        self.config_entries = SimpleNamespace(async_entries=lambda domain: [])
 
 
 class FakeConnection:
@@ -361,6 +364,69 @@ class HubMockRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.hass.states.set("sensor.epp_office_target_1_x", x)
         self.hass.states.set("sensor.epp_office_target_1_y", y)
         self.hass.states.set("sensor.epp_office_target_1_distance", distance)
+
+    PRIVATE_IRK = "00112233445566778899AABBCCDDEEFF"
+    PRIVATE_KEY = f"PRIVATE_BLE:{PRIVATE_IRK}"
+
+    def _configure_private_ble(
+        self,
+        *,
+        irk=PRIVATE_IRK,
+        title="BLE Device Tracker",
+        name_by_user="Alice's Watch",
+        device_name="Private BLE Device 001122",
+        current_address="AA:BB:CC:DD:EE:10",
+        state="home",
+        with_entry=True,
+        include_state=True,
+    ):
+        entries = []
+        if with_entry:
+            entries.append(
+                SimpleNamespace(
+                    entry_id="pble1",
+                    domain="private_ble_device",
+                    title=title,
+                    data={"irk": irk},
+                )
+            )
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: list(entries)
+            if domain == "private_ble_device"
+            else []
+        )
+        devices = {
+            "pble_dev": SimpleNamespace(
+                id="pble_dev",
+                identifiers={("private_ble_device", irk)},
+                config_entries={"pble1"},
+                name=device_name,
+                name_by_user=name_by_user,
+            )
+        }
+        self.hass._device_registry = SimpleNamespace(
+            devices=devices,
+            async_get=lambda device_id: devices.get(device_id),
+        )
+        entities = {
+            "device_tracker.alice_watch": SimpleNamespace(
+                entity_id="device_tracker.alice_watch",
+                domain="device_tracker",
+                config_entry_id="pble1",
+                device_id="pble_dev",
+            )
+        }
+        self.hass._entity_registry = SimpleNamespace(entities=entities)
+        if include_state:
+            attributes = {}
+            if current_address is not None:
+                attributes["current_address"] = current_address
+                attributes["source"] = "SCAN-1"
+            self.hass.states.set(
+                "device_tracker.alice_watch", state, attributes
+            )
+        else:
+            self.hass.states.remove("device_tracker.alice_watch")
 
     async def test_ble_address_callback_uses_real_signature_and_records_ads(self):
         info = SimpleNamespace(
@@ -726,6 +792,1317 @@ class HubMockRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.hub._stop_bluetooth()
         self.hub._bluetooth = self.hub_module.bluetooth_component
         self.hub._setup_bluetooth()
+
+    async def test_private_ble_rotating_addresses_resolve_to_single_identity(self):
+        self._configure_private_ble()
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Watch Ad Name",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["name"], "Alice's Watch")
+        self.assertEqual(record["current_address"], "AABBCCDDEE10")
+        self.assertEqual(record["identity_type"], "private_ble_device")
+        self.assertEqual(record["seen_count"], 1)
+        self.assertIsNone(self.hub.ble.get_device("AA:BB:CC:DD:EE:10"))
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+
+        # Second advertisement via the per-address callback reaches min_seen.
+        self.hass.ble_adv["AA:BB:CC:DD:EE:10"](
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Watch Ad Name",
+                rssi=-59,
+                source="SCAN-1",
+            )
+        )
+        self.assertEqual(
+            self.hub.ble.get_device(self.PRIVATE_KEY)["seen_count"], 2
+        )
+        payload = self.hub.build_ble_payload()
+        self.assertEqual(len(payload["devices"]), 1)
+        device = payload["devices"][0]
+        self.assertEqual(device["address"], self.PRIVATE_KEY)
+        self.assertEqual(device["name"], "Alice's Watch")
+        self.assertEqual(device["current_address"], "AABBCCDDEE10")
+        self.assertEqual(device["identity_type"], "private_ble_device")
+
+        # Rotate the raw address via the HA tracker state and advertise from it.
+        self.hass.states.set(
+            "device_tracker.alice_watch",
+            "home",
+            {"current_address": "AA:BB:CC:DD:EE:11", "source": "SCAN-1"},
+        )
+        self.hub._invalidate_registry_caches()
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:11",
+                name="Watch Ad Name",
+                rssi=-61,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        self.assertEqual(record["seen_count"], 3)
+        self.assertEqual(record["current_address"], "AABBCCDDEE11")
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+        self.assertIsNone(self.hub.ble.get_device("AA:BB:CC:DD:EE:11"))
+
+        # A metadata/address change on the identity updates the stored record
+        # and marks BLE dirty even without a new advertisement.
+        self.hub._ble_dirty = False
+        self.hass.states.set(
+            "device_tracker.alice_watch",
+            "home",
+            {"current_address": "AA:BB:CC:DD:EE:12", "source": "SCAN-1"},
+        )
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertEqual(
+            self.hub.ble.get_device(self.PRIVATE_KEY)["current_address"],
+            "AABBCCDDEE12",
+        )
+        self.assertTrue(self.hub._ble_dirty)
+
+        # An immediate unmapped rotated address triggers a throttled forced
+        # registry refresh and still resolves to the canonical identity.
+        self.hass.states.set(
+            "device_tracker.alice_watch",
+            "home",
+            {"current_address": "AA:BB:CC:DD:EE:13", "source": "SCAN-1"},
+        )
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:13",
+                name="Watch Ad Name",
+                rssi=-62,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        self.assertEqual(record["seen_count"], 4)
+        self.assertEqual(record["current_address"], "AABBCCDDEE13")
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+        self.assertIsNone(self.hub.ble.get_device("AA:BB:CC:DD:EE:13"))
+
+    async def test_private_ble_canonical_profile_labels_target(self):
+        self._configure_private_ble()
+        self.hub._invalidate_registry_caches()
+        self._set_valid_radar()
+        await self.hub.async_save_rooms(ROOM_CONFIG)
+        await self.hub.async_save_settings(
+            {"scanner_area_overrides": {"SCAN-1": "office"}}
+        )
+        await self.hub.async_save_profiles(
+            [
+                {
+                    "id": "alice",
+                    "name": "Alice",
+                    "color": "#112233",
+                    "devices": [
+                        {
+                            "address": self.PRIVATE_KEY,
+                            "name": "Alice's Watch",
+                            "main": True,
+                        }
+                    ],
+                }
+            ]
+        )
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Watch",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        self.hass.ble_adv["AA:BB:CC:DD:EE:10"](
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Watch",
+                rssi=-59,
+                source="SCAN-1",
+            )
+        )
+        self.hub._refresh_all_sensors(time_module.time(), publish=False)
+        state = self.hub.build_state_payload()
+        targets = state["global_targets"]
+        self.assertEqual(len(targets), 1)
+        target = next(iter(targets.values()))
+        self.assertEqual(target["profile_id"], "alice")
+        self.assertEqual(target["profile_name"], "Alice")
+        evidence = target["profile_evidence"]
+        self.assertIsNotNone(evidence)
+        evidence_device = evidence["devices"][0]
+        self.assertEqual(evidence_device["address"], self.PRIVATE_KEY)
+        self.assertEqual(evidence_device["device_name"], "Alice's Watch")
+
+    async def test_private_ble_unavailable_missing_and_removed_are_graceful(self):
+        # Unavailable tracker with stale current_address must not map.
+        self._configure_private_ble(
+            current_address="AA:BB:CC:DD:EE:21",
+            state="unavailable",
+        )
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:21",
+                name="Watch",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        self.assertIsNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertIsNotNone(self.hub.ble.get_device("AA:BB:CC:DD:EE:21"))
+        self.assertIsNone(
+            self.hub.ble.get_device("AA:BB:CC:DD:EE:21")["identity_type"]
+        )
+
+        # Missing current_address attribute / missing state also not mapped.
+        self._configure_private_ble(current_address=None)
+        self.hub._invalidate_registry_caches()
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:22",
+                name="Watch",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        self.assertIsNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertIsNotNone(self.hub.ble.get_device("AA:BB:CC:DD:EE:22"))
+
+        self._configure_private_ble(
+            current_address="AA:BB:CC:DD:EE:23", include_state=False
+        )
+        self.hub._invalidate_registry_caches()
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:23",
+                name="Watch",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        self.assertIsNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertIsNotNone(self.hub.ble.get_device("AA:BB:CC:DD:EE:23"))
+
+        # Removed config entry clears the mapping; normal devices stay raw.
+        self._configure_private_ble(with_entry=False)
+        self.hub._clear_private_ble_cache()
+        self.assertEqual(
+            self.hub._resolve_private_ble_identity("AA:BB:CC:DD:EE:10"), None
+        )
+        self.assertEqual(
+            self.hub._private_ble_address_map, {}
+        )
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:24",
+                name="Normal",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        normal = self.hub.ble.get_device("AA:BB:CC:DD:EE:24")
+        self.assertIsNotNone(normal)
+        self.assertEqual(normal["address"], "AA:BB:CC:DD:EE:24")
+        self.assertEqual(normal["current_address"], "AA:BB:CC:DD:EE:24")
+        self.assertIsNone(normal["identity_type"])
+
+        # Missing config entry APIs / registry APIs are handled defensively.
+        del self.hass.config_entries
+        self.hass._device_registry = SimpleNamespace()
+        self.hass._entity_registry = SimpleNamespace()
+        self.hub._clear_private_ble_cache()
+        self.assertIsNone(
+            self.hub._resolve_private_ble_identity("AA:BB:CC:DD:EE:24")
+        )
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: (_ for _ in ()).throw(
+                RuntimeError("config entries failed")
+            )
+        )
+        self.hub._clear_private_ble_cache()
+        self.assertIsNone(
+            self.hub._resolve_private_ble_identity("AA:BB:CC:DD:EE:24")
+        )
+
+    async def test_private_ble_refresh_detection_names_and_throttling(self):
+        entries_list = []
+        calls = []
+
+        def async_entries(domain):
+            calls.append(domain)
+            return list(entries_list)
+
+        self.hass.config_entries = SimpleNamespace(async_entries=async_entries)
+        self.hass._device_registry = SimpleNamespace(devices={})
+        self.hass._entity_registry = SimpleNamespace(entities={})
+        self.hub._clear_private_ble_cache()
+        current = [3000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            self.hub._refresh_private_ble_map(now=current[0])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(self.hub._private_ble_identities, {})
+
+            # New entry within TTL is not detected until refresh TTL expires.
+            entries_list.append(
+                SimpleNamespace(
+                    entry_id="pble1",
+                    domain="private_ble_device",
+                    title="BLE Device Tracker",
+                    data={"irk": self.PRIVATE_IRK},
+                )
+            )
+            self.hub._refresh_private_ble_map(now=current[0] + 0.2)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(self.hub._private_ble_identities, {})
+
+            current[0] = (
+                current[0]
+                + self.hub_module._PRIVATE_BLE_REFRESH_TTL_SECONDS
+                + 0.1
+            )
+            self.hub._refresh_private_ble_map(now=current[0])
+            self.assertEqual(len(calls), 2)
+            identity = self.hub._private_ble_identities[self.PRIVATE_KEY]
+            self.assertEqual(identity["name"], "Private BLE 001122")
+            self.assertIsNone(identity["current_address"])
+
+            # Generic entry/device names fall back; user/entry names take precedence.
+            self._configure_private_ble(
+                title="Alice Watch",
+                name_by_user=None,
+                device_name="Private BLE Device 001122",
+            )
+            self.hub._refresh_private_ble_map(force=True)
+            self.assertEqual(
+                self.hub._private_ble_identities[self.PRIVATE_KEY]["name"],
+                "Alice Watch",
+            )
+
+            self._configure_private_ble(
+                title="BLE Device Tracker",
+                name_by_user=None,
+                device_name="Renamed Device",
+            )
+            self.hub._refresh_private_ble_map(force=True)
+            self.assertEqual(
+                self.hub._private_ble_identities[self.PRIVATE_KEY]["name"],
+                "Renamed Device",
+            )
+
+            self._configure_private_ble(
+                title="Entry Name",
+                name_by_user="Alice's Watch",
+                device_name="Device Name",
+            )
+            self.hub._refresh_private_ble_map(force=True)
+            self.assertEqual(
+                self.hub._private_ble_identities[self.PRIVATE_KEY]["name"],
+                "Alice's Watch",
+            )
+
+            # On-demand refresh for unmapped ads is throttled by the same TTL.
+            original_async_entries = self.hass.config_entries.async_entries
+
+            def counted_entries(domain):
+                calls.append(domain)
+                return original_async_entries(domain)
+
+            self.hass.config_entries = SimpleNamespace(
+                async_entries=counted_entries
+            )
+            discovery = self.hass.ble_discovery[0]
+            calls.clear()
+            current[0] += 10.0
+            self.hub._clear_private_ble_cache()
+            discovery(
+                SimpleNamespace(
+                    address="AA:BB:CC:DD:EE:30",
+                    name="Normal",
+                    rssi=-60,
+                    source="SCAN-1",
+                ),
+                None,
+            )
+            self.assertEqual(len(calls), 1)
+            discovery(
+                SimpleNamespace(
+                    address="AA:BB:CC:DD:EE:31",
+                    name="Normal",
+                    rssi=-60,
+                    source="SCAN-1",
+                ),
+                None,
+            )
+            self.assertEqual(len(calls), 1)
+            current[0] += (
+                self.hub_module._PRIVATE_BLE_REFRESH_TTL_SECONDS + 0.1
+            )
+            discovery(
+                SimpleNamespace(
+                    address="AA:BB:CC:DD:EE:32",
+                    name="Normal",
+                    rssi=-60,
+                    source="SCAN-1",
+                ),
+                None,
+            )
+            self.assertEqual(len(calls), 2)
+
+    async def test_private_ble_multiple_entries_lowercase_irk_and_collision_safe(self):
+        irk_a = "00112233445566778899aabbccddeeff"
+        irk_b = "ffeeddccbbaa99887766554433221100"
+        entries = [
+            SimpleNamespace(
+                entry_id="pble_b",
+                domain="private_ble_device",
+                title="Bob Watch",
+                data={"irk": irk_b.upper()},
+            ),
+            SimpleNamespace(
+                entry_id="pble_a",
+                domain="private_ble_device",
+                title="Alice Watch",
+                data={"irk": f" {irk_a} "},
+            ),
+        ]
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: list(entries)
+            if domain == "private_ble_device"
+            else []
+        )
+        devices = {
+            "dev_a": SimpleNamespace(
+                id="dev_a",
+                identifiers={("private_ble_device", irk_a.lower())},
+                config_entries={"pble_a"},
+                name="Private BLE Device 001122",
+                name_by_user=None,
+            ),
+            "dev_b": SimpleNamespace(
+                id="dev_b",
+                identifiers={("private_ble_device", irk_b.lower())},
+                config_entries={"pble_b"},
+                name="Private BLE Device ffeedd",
+                name_by_user=None,
+            ),
+        }
+        self.hass._device_registry = SimpleNamespace(
+            devices=devices, async_get=lambda device_id: devices.get(device_id)
+        )
+        entities = {
+            "device_tracker.alice": SimpleNamespace(
+                entity_id="device_tracker.alice",
+                domain="device_tracker",
+                config_entry_id="pble_a",
+                device_id="dev_a",
+            ),
+            "device_tracker.bob": SimpleNamespace(
+                entity_id="device_tracker.bob",
+                domain="device_tracker",
+                config_entry_id="pble_b",
+                device_id="dev_b",
+            ),
+        }
+        self.hass._entity_registry = SimpleNamespace(entities=entities)
+        self.hass.states.set(
+            "device_tracker.alice",
+            "home",
+            {"current_address": "aa:bb:cc:dd:ee:01"},
+        )
+        self.hass.states.set(
+            "device_tracker.bob",
+            "not_home",
+            {"current_address": "AA-BB-CC-DD-EE-02"},
+        )
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:01",
+                name="Ad A",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:02",
+                name="Ad B",
+                rssi=-61,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        key_a = f"PRIVATE_BLE:{irk_a.upper()}"
+        key_b = f"PRIVATE_BLE:{irk_b.upper()}"
+        self.assertEqual(sorted(self.hub.ble.devices), [key_a, key_b])
+        self.assertEqual(self.hub.ble.get_device(key_a)["name"], "Alice Watch")
+        self.assertEqual(self.hub.ble.get_device(key_b)["name"], "Bob Watch")
+        self.assertEqual(
+            self.hub.ble.get_device(key_a)["current_address"], "AABBCCDDEE01"
+        )
+        self.assertEqual(
+            self.hub.ble.get_device(key_b)["current_address"], "AABBCCDDEE02"
+        )
+
+        # Two private entries reporting the same current address must not
+        # ambiguously map raw advertisements to either canonical identity.
+        self.hass.states.set(
+            "device_tracker.alice",
+            "home",
+            {"current_address": "AA:BB:CC:DD:EE:99"},
+        )
+        self.hass.states.set(
+            "device_tracker.bob",
+            "home",
+            {"current_address": "AA:BB:CC:DD:EE:99"},
+        )
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertEqual(self.hub._private_ble_address_map, {})
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:99",
+                name="Ambiguous",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        self.assertIsNotNone(self.hub.ble.get_device("AA:BB:CC:DD:EE:99"))
+        self.assertIsNone(
+            self.hub.ble.get_device("AA:BB:CC:DD:EE:99")["identity_type"]
+        )
+        self.assertEqual(
+            self.hub.ble.get_device(key_a)["seen_count"], 1
+        )
+
+    async def test_private_ble_rename_rotation_tick_events_and_stop_cleanup(self):
+        self._configure_private_ble(
+            name_by_user="Old Watch",
+            current_address="AA:BB:CC:DD:EE:10",
+        )
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Ad Name",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        self.hass.ble_adv["AA:BB:CC:DD:EE:10"](
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Ad Name",
+                rssi=-59,
+                source="SCAN-1",
+            )
+        )
+        events: list[dict] = []
+        unsub = self.hub.add_ble_listener(events.append)
+        try:
+            self.hub._last_ble_publish_ts = 0.0
+            await self.hub._async_tick()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[-1]["devices"][0]["name"], "Old Watch")
+
+            # A device rename propagates through the tick refresh into the
+            # broadcast event and bootstrap payload even without a new ad.
+            self.hass._device_registry.devices["pble_dev"].name_by_user = "New Watch"
+            self.hub._invalidate_registry_caches()
+            self.hub._last_ble_publish_ts = 0.0
+            await self.hub._async_tick()
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[-1]["devices"][0]["name"], "New Watch")
+            self.assertEqual(
+                self.hub.ble.get_device(self.PRIVATE_KEY)["seen_count"], 2
+            )
+            bootstrap = self.hub.build_bootstrap()
+            self.assertEqual(bootstrap["ble_devices"][0]["name"], "New Watch")
+
+            # A tracker current_address rotation propagates without a new ad.
+            self.hass.states.set(
+                "device_tracker.alice_watch",
+                "home",
+                {"current_address": "AA:BB:CC:DD:EE:11", "source": "SCAN-1"},
+            )
+            self.hub._invalidate_registry_caches()
+            self.hub._last_ble_publish_ts = 0.0
+            await self.hub._async_tick()
+            self.assertEqual(len(events), 3)
+            self.assertEqual(
+                events[-1]["devices"][0]["current_address"], "AABBCCDDEE11"
+            )
+            self.assertEqual(
+                self.hub.build_bootstrap()["ble_devices"][0]["current_address"],
+                "AABBCCDDEE11",
+            )
+        finally:
+            unsub()
+
+        self.hub._stop_bluetooth()
+        self.assertEqual(self.hub._private_ble_identities, {})
+        self.assertEqual(self.hub._private_ble_address_map, {})
+        self.assertIsNone(self.hub._private_ble_last_refresh_ts)
+        self.assertIsNone(self.hub._private_ble_last_ondemand_refresh_ts)
+
+    async def test_private_ble_canonical_prune_keeps_raw_callback_and_readds(self):
+        self._configure_private_ble(current_address="AA:BB:CC:DD:EE:10")
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Ad",
+                rssi=-60,
+                source="SCAN-1",
+            ),
+            None,
+        )
+        self.hass.ble_adv["AA:BB:CC:DD:EE:10"](
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Ad",
+                rssi=-59,
+                source="SCAN-1",
+            )
+        )
+        self.assertEqual(
+            len(self.hub.build_ble_payload()["devices"]), 1
+        )
+        removed = self.hub.ble.prune(time_module.time() + 1000.0)
+        self.assertEqual(removed, {self.PRIVATE_KEY})
+        self.assertIn("AA:BB:CC:DD:EE:10", self.hub._ble_adv_unsubs)
+        self.hub._invalidate_registry_caches()
+        self.hass.ble_adv["AA:BB:CC:DD:EE:10"](
+            SimpleNamespace(
+                address="AA:BB:CC:DD:EE:10",
+                name="Ad",
+                rssi=-61,
+                source="SCAN-1",
+            )
+        )
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["seen_count"], 1)
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+
+    async def test_private_ble_raw_fallback_reconciled_on_resolve_and_rotation(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        raw_b = "AA:BB:CC:DD:EE:11"
+        self._configure_private_ble(
+            current_address=raw_a, state="unavailable"
+        )
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-60, source="SCAN-1"
+            ),
+            None,
+        )
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-59, source="SCAN-1"
+            )
+        )
+        raw_record = self.hub.ble.get_device(raw_a)
+        self.assertIsNotNone(raw_record)
+        self.assertEqual(raw_record["seen_count"], 2)
+        self.assertIsNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertIn(raw_a, self.hub._last_ble_ad)
+        self.assertIn(raw_a, self.hub._ble_service_info_cache)
+        self.assertIn(raw_a, self.hub._ble_adv_unsubs)
+
+        # Mapping resolves the same raw address: refresh sweeps/migrates raw row.
+        self._configure_private_ble(current_address=raw_a, state="home")
+        self.hub._invalidate_registry_caches()
+        self.hub._ble_dirty = False
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertIsNone(self.hub.ble.get_device(raw_a))
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["seen_count"], 2)
+        self.assertEqual(record["name"], "Alice's Watch")
+        self.assertEqual(record["current_address"], "AABBCCDDEE10")
+        self.assertEqual(record["identity_type"], "private_ble_device")
+        self.assertTrue(self.hub._ble_dirty)
+        self.assertNotIn(raw_a, self.hub._last_ble_ad)
+        self.assertNotIn(raw_a, self.hub._ble_service_info_cache)
+        self.assertIn(raw_a, self.hub._ble_adv_unsubs)
+
+        # Rotate while tracker is unavailable: raw fallback B appears alongside
+        # the canonical record, then is removed when the mapping recovers.
+        self._configure_private_ble(
+            current_address=raw_a, state="unavailable"
+        )
+        self.hub._invalidate_registry_caches()
+        discovery(
+            SimpleNamespace(
+                address=raw_b, name="Watch", rssi=-61, source="SCAN-1"
+            ),
+            None,
+        )
+        self.assertIsNotNone(self.hub.ble.get_device(raw_b))
+        self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self._configure_private_ble(current_address=raw_b, state="home")
+        self.hub._invalidate_registry_caches()
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertIsNone(self.hub.ble.get_device(raw_b))
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        # Canonical sightings (2) plus the raw fallback sighting (1) merge.
+        self.assertEqual(record["seen_count"], 3)
+        self.assertEqual(record["current_address"], "AABBCCDDEE11")
+        self.assertIn(raw_b, self.hub._ble_adv_unsubs)
+
+        # Fallback -> direct ad resolution without manual refresh also removes
+        # the old raw row and clears raw caches/dedupe.
+        self.hub.ble.devices.clear()
+        self.hub._clear_private_ble_cache()
+        self._configure_private_ble(
+            current_address=raw_a, state="unavailable"
+        )
+        self.hub._invalidate_registry_caches()
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-62, source="SCAN-1"
+            )
+        )
+        self.assertIsNotNone(self.hub.ble.get_device(raw_a))
+        self.hub._last_ble_ad[raw_a] = (((-62, "SCAN-1"), time_module.time()))
+        self._configure_private_ble(current_address=raw_a, state="home")
+        self.hub._invalidate_registry_caches()
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-61, source="SCAN-1"
+            )
+        )
+        self.assertIsNone(self.hub.ble.get_device(raw_a))
+        self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+        # The just-recorded raw address dedupe entry is preserved, while stale
+        # raw service-info cache entries are still cleared.
+        self.assertIn(raw_a, self.hub._last_ble_ad)
+        self.assertNotIn(raw_a, self.hub._ble_service_info_cache)
+
+    async def test_private_ble_entry_removal_cleanup_and_readd(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        self._configure_private_ble(current_address=raw_a)
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-60, source="SCAN-1"
+            ),
+            None,
+        )
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-59, source="SCAN-1"
+            )
+        )
+        self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertIn("AABBCCDDEE10", self.hub._private_ble_known_addresses[self.PRIVATE_KEY])
+        self.assertIn(raw_a, self.hub._last_ble_ad)
+        self.assertIn(raw_a, self.hub._ble_service_info_cache)
+
+        self._configure_private_ble(with_entry=False)
+        self.hub._ble_dirty = False
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertEqual(self.hub.ble.devices, {})
+        self.assertTrue(self.hub._ble_dirty)
+        self.assertEqual(self.hub._private_ble_identities, {})
+        self.assertEqual(self.hub._private_ble_address_map, {})
+        self.assertNotIn(self.PRIVATE_KEY, self.hub._private_ble_known_addresses)
+        self.assertNotIn(raw_a, self.hub._last_ble_ad)
+        self.assertNotIn(raw_a, self.hub._ble_service_info_cache)
+        self.assertIn(raw_a, self.hub._ble_adv_unsubs)
+
+        # Re-adding the entry works and does not resurrect raw duplicates.
+        raw_b = "AA:BB:CC:DD:EE:11"
+        self._configure_private_ble(current_address=raw_b)
+        self.hub._invalidate_registry_caches()
+        discovery(
+            SimpleNamespace(
+                address=raw_b, name="Watch", rssi=-60, source="SCAN-1"
+            ),
+            None,
+        )
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["current_address"], "AABBCCDDEE11")
+        self.assertIsNone(self.hub.ble.get_device(raw_b))
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+
+    async def test_private_ble_prune_cleans_raw_caches_and_dedupe_bound(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        self._configure_private_ble(current_address=raw_a)
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-60, source="SCAN-1"
+            ),
+            None,
+        )
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-59, source="SCAN-1"
+            )
+        )
+        self.assertIn(raw_a, self.hub._last_ble_ad)
+        self.assertIn(raw_a, self.hub._ble_service_info_cache)
+        future = time_module.time() + 1000.0
+        with mock.patch.object(
+            self.hub_module.time, "time", return_value=future
+        ):
+            await self.hub._async_tick()
+        self.assertIsNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertNotIn(raw_a, self.hub._last_ble_ad)
+        self.assertNotIn(raw_a, self.hub._ble_service_info_cache)
+        self.assertIn(raw_a, self.hub._ble_adv_unsubs)
+        with mock.patch.object(
+            self.hub_module.time, "time", return_value=future + 1.0
+        ):
+            self.hass.ble_adv[raw_a](
+                SimpleNamespace(
+                    address=raw_a, name="Watch", rssi=-61, source="SCAN-1"
+                )
+            )
+        record = self.hub.ble.get_device(self.PRIVATE_KEY)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["seen_count"], 1)
+        self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+
+        # Dedupe entries are directly aged/capped alongside aux maps.
+        now = 1000.0
+        self.hub._last_ble_ad = {
+            "STALE": (((-60, "s")), now - 1.0),
+            "FRESH": (((-60, "s")), now - 0.01),
+        }
+        self.hub._prune_ble_adv_aux_maps(now)
+        self.assertNotIn("STALE", self.hub._last_ble_ad)
+        self.assertIn("FRESH", self.hub._last_ble_ad)
+        with mock.patch.object(self.hub_module, "_BLE_ADV_AUX_CAP", 2):
+            for index in range(5):
+                self.hub._last_ble_ad[f"A{index}"] = (
+                    ((-60, "s")),
+                    now - 0.02 + index * 0.001,
+                )
+            self.hub._prune_ble_adv_aux_maps(now)
+            self.assertLessEqual(len(self.hub._last_ble_ad), 2)
+
+    async def test_private_ble_no_registry_scans_without_valid_entries(self):
+        self.hub._private_ble_identities = {}
+        self.hub._private_ble_address_map = {}
+        self.hub._private_ble_known_addresses = {}
+        invalid_entries = [
+            SimpleNamespace(
+                entry_id="bad1",
+                domain="private_ble_device",
+                data={"irk": "junk00112233445566778899aabbccddeeff"},
+            ),
+            SimpleNamespace(
+                entry_id="bad2",
+                domain="private_ble_device",
+                data={"irk": "short"},
+            ),
+            SimpleNamespace(
+                entry_id="bad3",
+                domain="private_ble_device",
+                data={},
+            ),
+        ]
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: list(invalid_entries)
+        )
+        with mock.patch.object(
+            self.hub_module.er,
+            "async_get",
+            side_effect=AssertionError("entity registry touched"),
+        ), mock.patch.object(
+            self.hub_module.dr,
+            "async_get",
+            side_effect=AssertionError("device registry touched"),
+        ):
+            self.hub._refresh_private_ble_map(force=True)
+        self.assertEqual(self.hub._private_ble_identities, {})
+        self.assertEqual(self.hub._private_ble_address_map, {})
+
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: []
+        )
+        with mock.patch.object(
+            self.hub_module.er,
+            "async_get",
+            side_effect=AssertionError("entity registry touched"),
+        ), mock.patch.object(
+            self.hub_module.dr,
+            "async_get",
+            side_effect=AssertionError("device registry touched"),
+        ):
+            self.hub._refresh_private_ble_map(force=True)
+        self.assertEqual(self.hub._private_ble_identities, {})
+        self.assertEqual(self.hub._private_ble_address_map, {})
+
+        # Disabled/absent Bluetooth skips even non-forced refresh work.
+        self.hub._bluetooth = None
+        self.hub._ble_available = False
+        self.hub._private_ble_last_refresh_ts = None
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: (_ for _ in ()).throw(
+                AssertionError("config entries touched")
+            )
+        )
+        self.hub._refresh_private_ble_map()
+
+    async def test_private_ble_normalize_irk_strict_and_separators(self):
+        normalize = self.hub_module._normalize_irk
+        expected = "00112233445566778899AABBCCDDEEFF"
+        for value in (
+            expected.lower(),
+            f" {expected.lower()} ",
+            f"irk:{expected}",
+            f"IRK : {expected[:8]}-{expected[8:12]}-{expected[12:16]}-{expected[16:20]}-{expected[20:]}",
+            "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff",
+            "00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff",
+        ):
+            self.assertEqual(normalize(value), expected)
+        for value in (
+            f"junk{expected}",
+            f"{expected}junk",
+            f"zz{expected}",
+            "00112233445566778899aabbccddeezz",
+            "00112233445566778899aabbccddee",
+            "00112233445566778899aabbccddeeff00",
+            None,
+            123,
+        ):
+            self.assertEqual(normalize(value), "")
+
+    async def test_private_ble_transient_config_entries_error_preserves_identity(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        raw_b = "AA:BB:CC:DD:EE:11"
+        self._configure_private_ble(current_address=raw_a)
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-60, source="SCAN-1"
+            ),
+            None,
+        )
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-59, source="SCAN-1"
+            )
+        )
+        self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertIn(
+            "AABBCCDDEE10",
+            self.hub._private_ble_known_addresses[self.PRIVATE_KEY],
+        )
+        self.assertEqual(
+            self.hub._private_ble_address_map, {"AABBCCDDEE10": self.PRIVATE_KEY}
+        )
+
+        # config_entries API exception must not be treated as "all removed".
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: (_ for _ in ()).throw(
+                RuntimeError("transient config entries failure")
+            )
+        )
+        self.hub._invalidate_registry_caches()
+        self.hub._ble_dirty = False
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertEqual(
+            self.hub.ble.get_device(self.PRIVATE_KEY)["seen_count"], 2
+        )
+        self.assertIn(self.PRIVATE_KEY, self.hub._private_ble_identities)
+        self.assertEqual(
+            self.hub._private_ble_address_map, {"AABBCCDDEE10": self.PRIVATE_KEY}
+        )
+        self.assertIn(
+            "AABBCCDDEE10",
+            self.hub._private_ble_known_addresses[self.PRIVATE_KEY],
+        )
+        self.assertFalse(self.hub._ble_dirty)
+
+        # Malformed/None API result also skips cleanup rather than deleting.
+        for malformed in (None, 42, "not-a-list", {"bad": "mapping"}):
+            self.hass.config_entries = SimpleNamespace(
+                async_entries=lambda domain, value=malformed: value
+            )
+            self.hub._invalidate_registry_caches()
+            self.hub._refresh_private_ble_map(force=True)
+            self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+            self.assertIn(self.PRIVATE_KEY, self.hub._private_ble_identities)
+
+        # Recovery: valid empty list is authoritative and cleans up, while a
+        # restored valid entry/rotation rebuilds mapping normally.
+        self._configure_private_ble(current_address=raw_b)
+        self.hub._invalidate_registry_caches()
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertEqual(
+            self.hub.ble.get_device(self.PRIVATE_KEY)["current_address"],
+            "AABBCCDDEE11",
+        )
+        self.assertEqual(
+            self.hub._private_ble_address_map, {"AABBCCDDEE11": self.PRIVATE_KEY}
+        )
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: []
+        )
+        self.hub._invalidate_registry_caches()
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertIsNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+        self.assertEqual(self.hub._private_ble_identities, {})
+
+    async def test_private_ble_record_dedupe_preserved_after_resolve(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        current = [6000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            self._configure_private_ble(
+                current_address=raw_a, state="unavailable"
+            )
+            self.hub._invalidate_registry_caches()
+            discovery = self.hass.ble_discovery[0]
+            discovery(
+                SimpleNamespace(
+                    address=raw_a, name="Watch", rssi=-62, source="SCAN-1"
+                ),
+                None,
+            )
+            self.assertIsNotNone(self.hub.ble.get_device(raw_a))
+            self._configure_private_ble(current_address=raw_a, state="home")
+            self.hub._invalidate_registry_caches()
+            current[0] = 6001.0
+            self.hass.ble_adv[raw_a](
+                SimpleNamespace(
+                    address=raw_a, name="Watch", rssi=-61, source="SCAN-1"
+                )
+            )
+            record = self.hub.ble.get_device(self.PRIVATE_KEY)
+            self.assertIsNotNone(record)
+            self.assertEqual(record["seen_count"], 2)
+            self.assertIsNone(self.hub.ble.get_device(raw_a))
+            self.assertIn(raw_a, self.hub._last_ble_ad)
+            # Same address/rssi/source inside the 30ms dedupe window is ignored.
+            current[0] = 6001.005
+            self.hass.ble_adv[raw_a](
+                SimpleNamespace(
+                    address=raw_a, name="Watch", rssi=-61, source="SCAN-1"
+                )
+            )
+            self.assertEqual(
+                self.hub.ble.get_device(self.PRIVATE_KEY)["seen_count"], 2
+            )
+            self.assertEqual(list(self.hub.ble.devices), [self.PRIVATE_KEY])
+
+    async def test_registry_views_supported_without_deprecated_access(self):
+        class StrictRegistryView:
+            def __init__(self, values):
+                self._values = list(values)
+
+            def __iter__(self):
+                return iter(self._values)
+
+            @property
+            def items(self):
+                raise AssertionError("deprecated view.items accessed")
+
+            @property
+            def values(self):
+                raise AssertionError("deprecated view.values accessed")
+
+        class StrictDevice:
+            def __init__(self):
+                self.id = "strict_dev"
+                self.area_id = "office"
+                self.identifiers = {
+                    ("private_ble_device", self_irk),
+                    ("esphome", "strict-proxy"),
+                }
+                self.connections = {("bluetooth", "AA:BB:CC:DD:EE:77")}
+                self.name = "Private BLE Device 001122"
+                self.name_by_user = "Strict Watch"
+                self.config_entry_id = "ce_strict"
+
+            @property
+            def config_entries(self):
+                raise AssertionError("deprecated device.config_entries accessed")
+
+        class StrictEntity:
+            def __init__(self):
+                self.entity_id = "device_tracker.strict_watch"
+                self.domain = "device_tracker"
+                self.config_entry_id = "pble1"
+                self.device_id = "strict_dev"
+
+        self_irk = self.PRIVATE_IRK
+        strict_device = StrictDevice()
+        strict_device.identifiers = {
+            ("private_ble_device", self.PRIVATE_IRK),
+            ("esphome", "strict-proxy"),
+        }
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: [
+                SimpleNamespace(
+                    entry_id="pble1",
+                    domain="private_ble_device",
+                    title="BLE Device Tracker",
+                    data={"irk": self.PRIVATE_IRK},
+                )
+            ]
+        )
+        device_view = StrictRegistryView([strict_device])
+        entity_view = StrictRegistryView([StrictEntity()])
+        self.hass._device_registry = SimpleNamespace(
+            devices=device_view,
+            async_get=lambda device_id: strict_device
+            if device_id == strict_device.id
+            else None,
+        )
+        self.hass._entity_registry = SimpleNamespace(entities=entity_view)
+        self.hass.states.set(
+            "device_tracker.strict_watch",
+            "home",
+            {"current_address": "AA:BB:CC:DD:EE:10", "source": "SCAN-1"},
+        )
+        self.hub._invalidate_registry_caches()
+        self.hub._refresh_private_ble_map(force=True)
+        identity = self.hub._private_ble_identities[self.PRIVATE_KEY]
+        self.assertEqual(identity["name"], "Strict Watch")
+        self.assertEqual(identity["current_address"], "AABBCCDDEE10")
+        self.assertEqual(
+            self.hub._private_ble_address_map, {"AABBCCDDEE10": self.PRIVATE_KEY}
+        )
+
+        # Scanner mapping uses the same safe view iteration and config_entry_id.
+        lookup = self.hub._scanner_lookup(force=True)
+        self.assertEqual(lookup["config_entries"]["CE_STRICT"], "office")
+        self.assertEqual(lookup["device_ids"]["STRICT_DEV"], "office")
+        self.assertEqual(lookup["identifiers"]["STRICT-PROXY"], "office")
+        self.assertEqual(lookup["mac"]["AABBCCDDEE77"], "office")
+        self.assertEqual(
+            self.hub._resolve_scanner_area("ce_strict", lookup), "office"
+        )
+        # Radar candidate detection also safely reads the entity view.
+        self.assertIsInstance(self.hub.get_radar_candidates(), list)
+
+        self.hub._private_ble_last_refresh_ts = 123.0
+        self.hub._private_ble_last_ondemand_refresh_ts = 456.0
+        self.hub._invalidate_registry_caches()
+        self.assertIsNone(self.hub._private_ble_last_refresh_ts)
+        self.assertIsNone(self.hub._private_ble_last_ondemand_refresh_ts)
+
+    async def test_private_ble_registry_failure_preserves_identity_and_recovers(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        raw_b = "AA:BB:CC:DD:EE:11"
+        self._configure_private_ble(current_address=raw_a)
+        self.hub._invalidate_registry_caches()
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-60, source="SCAN-1"
+            ),
+            None,
+        )
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-59, source="SCAN-1"
+            )
+        )
+        self.assertEqual(
+            self.hub.ble.get_device(self.PRIVATE_KEY)["seen_count"], 2
+        )
+        self.assertIn(
+            "AABBCCDDEE10",
+            self.hub._private_ble_known_addresses[self.PRIVATE_KEY],
+        )
+
+        for which, mode in (
+            ("er", "raise"),
+            ("er", "none"),
+            ("dr", "raise"),
+            ("dr", "none"),
+        ):
+            module = self.hub_module.er if which == "er" else self.hub_module.dr
+            if mode == "raise":
+                patcher = mock.patch.object(
+                    module,
+                    "async_get",
+                    side_effect=RuntimeError("registry temporarily unavailable"),
+                )
+            else:
+                patcher = mock.patch.object(
+                    module, "async_get", return_value=None
+                )
+            self.hub._invalidate_registry_caches()
+            self.hub._ble_dirty = False
+            with patcher:
+                self.hub._refresh_private_ble_map(force=True)
+            self.assertIsNotNone(self.hub.ble.get_device(self.PRIVATE_KEY))
+            self.assertEqual(
+                self.hub.ble.get_device(self.PRIVATE_KEY)["seen_count"], 2
+            )
+            identity = self.hub._private_ble_identities.get(self.PRIVATE_KEY)
+            self.assertIsNotNone(identity)
+            self.assertEqual(identity["name"], "Alice's Watch")
+            self.assertEqual(
+                self.hub._private_ble_address_map,
+                {"AABBCCDDEE10": self.PRIVATE_KEY},
+            )
+            self.assertIn(
+                "AABBCCDDEE10",
+                self.hub._private_ble_known_addresses[self.PRIVATE_KEY],
+            )
+            self.assertFalse(self.hub._ble_dirty)
+
+        # Recovery applies a rotated tracker address normally.
+        self.hass.states.set(
+            "device_tracker.alice_watch",
+            "home",
+            {"current_address": raw_b, "source": "SCAN-1"},
+        )
+        self.hub._invalidate_registry_caches()
+        self.hub._refresh_private_ble_map(force=True)
+        self.assertEqual(
+            self.hub._private_ble_address_map, {"AABBCCDDEE11": self.PRIVATE_KEY}
+        )
+        self.assertEqual(
+            self.hub.ble.get_device(self.PRIVATE_KEY)["current_address"],
+            "AABBCCDDEE11",
+        )
+
+    async def test_private_ble_setup_refresh_runs_only_when_ble_api_available(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        original_api = getattr(
+            self.hub_module.bluetooth_component,
+            "async_register_advertisement_callback",
+        )
+        try:
+            self.hub_module.bluetooth_component.async_register_advertisement_callback = None
+            self.hub._stop_bluetooth()
+            with mock.patch.object(
+                self.hub, "_refresh_private_ble_map"
+            ) as refresh:
+                self.hub._setup_bluetooth()
+                refresh.assert_not_called()
+            self.assertFalse(self.hub._ble_available)
+            self.assertEqual(self.hub._private_ble_identities, {})
+        finally:
+            self.hub_module.bluetooth_component.async_register_advertisement_callback = original_api
+
+        self._configure_private_ble(current_address=raw_a)
+        self.hub._stop_bluetooth()
+        self.hub._setup_bluetooth()
+        self.assertTrue(self.hub._ble_available)
+        self.assertIn(self.PRIVATE_KEY, self.hub._private_ble_identities)
+        self.assertEqual(
+            self.hub._private_ble_address_map, {"AABBCCDDEE10": self.PRIVATE_KEY}
+        )
+
+    async def test_private_ble_rename_broadcasts_state_evidence(self):
+        raw_a = "AA:BB:CC:DD:EE:10"
+        self._configure_private_ble(
+            name_by_user="Old Watch", current_address=raw_a
+        )
+        self.hub._invalidate_registry_caches()
+        self._set_valid_radar()
+        await self.hub.async_save_rooms(ROOM_CONFIG)
+        await self.hub.async_save_settings(
+            {"scanner_area_overrides": {"SCAN-1": "office"}}
+        )
+        await self.hub.async_save_profiles(
+            [
+                {
+                    "id": "alice",
+                    "name": "Alice",
+                    "color": "#112233",
+                    "devices": [
+                        {
+                            "address": self.PRIVATE_KEY,
+                            "name": "Old Watch",
+                            "main": True,
+                        }
+                    ],
+                }
+            ]
+        )
+        discovery = self.hass.ble_discovery[0]
+        discovery(
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-60, source="SCAN-1"
+            ),
+            None,
+        )
+        self.hass.ble_adv[raw_a](
+            SimpleNamespace(
+                address=raw_a, name="Watch", rssi=-59, source="SCAN-1"
+            )
+        )
+        self.hub._refresh_all_sensors(time_module.time(), publish=False)
+        self.hub._publish_state(time_module.time(), force=True)
+        events: list[dict] = []
+        unsub = self.hub.add_state_listener(events.append)
+        try:
+            await self.hub._async_tick()
+            events.clear()
+            self.hass._device_registry.devices["pble_dev"].name_by_user = (
+                "New Watch"
+            )
+            self.hub._invalidate_registry_caches()
+            self.hub._last_ble_publish_ts = 0.0
+            await self.hub._async_tick()
+            self.assertTrue(events)
+            target = next(iter(events[-1]["global_targets"].values()))
+            self.assertEqual(target["profile_id"], "alice")
+            self.assertEqual(target["profile_name"], "Alice")
+            evidence = target["profile_evidence"]
+            self.assertIsNotNone(evidence)
+            self.assertEqual(
+                evidence["devices"][0]["device_name"], "New Watch"
+            )
+            self.assertEqual(
+                evidence["devices"][0]["identity_type"], "private_ble_device"
+            )
+            self.assertEqual(
+                evidence["devices"][0]["current_address"], "AABBCCDDEE10"
+            )
+        finally:
+            unsub()
 
     async def test_radar_state_changed_immediate_and_no_tick_storm(self):
         current = [2000.0]

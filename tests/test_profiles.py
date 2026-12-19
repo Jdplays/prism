@@ -105,6 +105,30 @@ class ProfileMatchingTests(unittest.TestCase):
         self.assertEqual(evidence["devices"][0]["address"], "AA:BB:CC:DD:EE:01")
         self.assertTrue(evidence["devices"][0]["main"])
         self.assertEqual(evidence["devices"][0]["area_id"], "office")
+        self.assertIn("identity_type", evidence["devices"][0])
+        self.assertIn("current_address", evidence["devices"][0])
+        self.assertIsNone(evidence["devices"][0]["identity_type"])
+
+    def test_private_ble_evidence_includes_identity_metadata(self):
+        canonical = "PRIVATE_BLE:00112233445566778899AABBCCDDEEFF"
+        device = make_device(canonical, "Alice Watch", rssi=-55, age=2.0)
+        device["identity_type"] = "private_ble_device"
+        device["current_address"] = "AABBCCDDEE10"
+        profile = make_profile(
+            "pf_1",
+            "Alice",
+            "#ff0000",
+            [{"address": canonical, "name": "Alice Watch", "main": True}],
+        )
+        targets = {"gt_111122223333": make_target("gt_111122223333")}
+        result = label_targets(targets, [device], ROOMS, [profile], NOW)
+        evidence = result["gt_111122223333"]["profile_evidence"]
+        self.assertIsNotNone(evidence)
+        evidence_device = evidence["devices"][0]
+        self.assertEqual(evidence_device["address"], canonical)
+        self.assertEqual(evidence_device["device_name"], "Alice Watch")
+        self.assertEqual(evidence_device["identity_type"], "private_ble_device")
+        self.assertEqual(evidence_device["current_address"], "AABBCCDDEE10")
 
     def test_main_device_beats_secondary_for_same_profile(self):
         main_device = make_device("AA:BB:CC:DD:EE:01", "Main", rssi=-70, age=5.0)

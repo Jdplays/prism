@@ -207,6 +207,12 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+function isPrivateBleIdentityKey(address) {
+  return /^PRIVATE_BLE:[0-9A-F]{32}$/.test(
+    String(address || "").trim().toUpperCase(),
+  );
+}
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -903,6 +909,7 @@ class PrismPanel extends HTMLElement {
       } else {
         this._renderBleDeviceList();
       }
+      this._updateProfileCardSummaries();
       if (scannersChanged) {
         if (focusedInList("#scanner-list")) {
           this._pendingScannerRender = true;
@@ -2030,14 +2037,57 @@ class PrismPanel extends HTMLElement {
   // ------------------------------------------------------------------
   // Profiles & BLE devices UI
   // ------------------------------------------------------------------
+  _discoveredBleByAddress() {
+    const discoveredByAddress = new Map();
+    for (const device of this._bleDevices || []) {
+      const key = String(device.address || "").trim().toUpperCase();
+      if (key) discoveredByAddress.set(key, device);
+    }
+    return discoveredByAddress;
+  }
+
+  _profileCardSummaryText(profile, discoveredByAddress) {
+    const devices = Array.isArray(profile.devices) ? profile.devices : [];
+    const mainDevice = devices.find((device) => device.main);
+    let mainLabel = "";
+    if (mainDevice) {
+      const mainKey = String(mainDevice.address || "").trim().toUpperCase();
+      const discovered = discoveredByAddress.get(mainKey);
+      mainLabel = (discovered && discovered.name) || mainDevice.name || "";
+      if (!mainLabel && isPrivateBleIdentityKey(mainKey)) {
+        mainLabel = "Private BLE Device";
+      }
+      if (!mainLabel) mainLabel = mainDevice.address || "";
+    }
+    return `${devices.length} device(s) assigned${
+      mainDevice ? ` · main: ${mainLabel}` : " · no main device set"
+    }`;
+  }
+
+  _updateProfileCardSummaries() {
+    if (!this._profilesDraft) return;
+    const discoveredByAddress = this._discoveredBleByAddress();
+    const summaries = this.shadowRoot.querySelectorAll("[data-profile-summary]");
+    for (const node of summaries) {
+      const index = Number(node.dataset.profileSummary);
+      const profile = this._profilesDraft[index];
+      if (!profile) continue;
+      const text = this._profileCardSummaryText(profile, discoveredByAddress);
+      if (node.textContent !== text) node.textContent = text;
+    }
+  }
+
   _renderProfilesTab() {
     const pane = this.shadowRoot.querySelector("#stab-profiles");
     if (!pane) return;
 
+    const discoveredByAddress = this._discoveredBleByAddress();
     const profileCards = (this._profilesDraft || [])
       .map((profile, index) => {
-        const devices = Array.isArray(profile.devices) ? profile.devices : [];
-        const mainDevice = devices.find((device) => device.main);
+        const summary = this._profileCardSummaryText(
+          profile,
+          discoveredByAddress,
+        );
         return `<div class="profile-card">
           <div class="row">
             <input type="color" data-profile-index="${index}" data-profile-field="color" value="${escapeHtml(validHexColor(profile.color) ? profile.color : "#2ec4b6")}" title="Profile color">
@@ -2046,9 +2096,7 @@ class PrismPanel extends HTMLElement {
             </label>
             <button class="danger" data-action="delete-profile" data-profile-index="${index}" title="Delete profile">Delete</button>
           </div>
-          <div class="muted small" style="margin-top:6px">
-            ${devices.length} device(s) assigned${mainDevice ? ` · main: ${escapeHtml(mainDevice.name || mainDevice.address)}` : " · no main device set"}
-          </div>
+          <div class="muted small profile-card-summary" data-profile-summary="${index}" style="margin-top:6px">${escapeHtml(summary)}</div>
         </div>`;
       })
       .join("");
@@ -2060,7 +2108,7 @@ class PrismPanel extends HTMLElement {
             <h3>Profiles</h3>
             <button data-action="add-profile">Add profile</button>
           </div>
-          <p class="hint">Assign BLE devices to people. A device belongs to at most one profile. A profile should have one main device; secondary devices carry less weight.</p>
+          <p class="hint">Assign BLE devices to people. A device belongs to at most one profile. A profile should have one main device; secondary devices carry less weight. Devices using rotating addresses (Apple Watch/iPhone) are resolved through Home Assistant's <strong>Private BLE Device</strong> integration when configured; rename the HA device or config entry for a clean label.</p>
           <div class="profile-list">
             ${profileCards || '<p class="hint">No profiles yet. Add a profile, then assign discovered BLE devices.</p>'}
           </div>
@@ -2076,7 +2124,8 @@ class PrismPanel extends HTMLElement {
             <span id="ble-device-count" class="muted small"></span>
           </div>
           <div id="ble-availability-banner" class="banner hidden" role="status"></div>
-          <input type="search" data-filter="ble" placeholder="Filter by address, name, area..." value="${escapeHtml(this._profilesFilter)}" style="margin-bottom:10px">
+          <p class="hint">Private BLE Devices show one stable row across address rotations with their HA friendly name and current raw address. Rename the device in Home Assistant (Settings → Devices &amp; Services → Private BLE Device) to control the label used in profiles and radar labels.</p>
+          <input type="search" data-filter="ble" placeholder="Filter by address, name, current address, area..." value="${escapeHtml(this._profilesFilter)}" style="margin-bottom:10px">
           <div id="ble-device-list"></div>
         </div>
         <div class="card">
@@ -2164,9 +2213,12 @@ class PrismPanel extends HTMLElement {
         const key = String(assigned.address || "").trim().toUpperCase();
         if (!key) continue;
         if (!rowsByAddress.has(key)) {
+          const isPrivateAssigned = isPrivateBleIdentityKey(key);
           rowsByAddress.set(key, {
             address: key,
             name: assigned.name || "",
+            identity_type: isPrivateAssigned ? "private_ble_device" : null,
+            current_address: null,
             rssi: null,
             best_rssi: null,
             seen_count: 0,
@@ -2196,7 +2248,9 @@ class PrismPanel extends HTMLElement {
           .toLowerCase();
         return (
           String(device.address).toLowerCase().includes(filter) ||
+          String(device.current_address || "").toLowerCase().includes(filter) ||
           String(device.name || "").toLowerCase().includes(filter) ||
+          String(device.identity_type || "").toLowerCase().includes(filter) ||
           areas.includes(filter)
         );
       })
@@ -2249,23 +2303,40 @@ class PrismPanel extends HTMLElement {
             : "—";
         const seenCount = Number(device.seen_count) || 0;
         const scannerTitle = JSON.stringify(device.scanners || {});
+        const isPrivateBle =
+          String(device.identity_type || "").toLowerCase() === "private_ble_device" ||
+          isPrivateBleIdentityKey(device.address);
+        const displayName =
+          device.name || (isPrivateBle ? "Private BLE Device" : "(unnamed device)");
+        const canonicalTitle = `Canonical identity: ${device.address}`;
+        const currentAddress = String(device.current_address || "");
+        const privateBadge = isPrivateBle
+          ? ` <span class="badge" title="${escapeHtml(canonicalTitle)}">Private BLE Device</span>`
+          : "";
+        const addressBlock = isPrivateBle
+          ? `<div class="mono" title="${escapeHtml(canonicalTitle)}">${
+              currentAddress
+                ? `Current address ${escapeHtml(currentAddress)}`
+                : "Current address unavailable"
+            }</div>`
+          : `<div class="mono">${escapeHtml(device.address)}</div>`;
         return `<div class="ble-device${device.missing ? " missing" : ""}">
           <div>
-            <div><strong>${escapeHtml(device.name || "(unnamed device)")}</strong></div>
-            <div class="mono">${escapeHtml(device.address)}</div>
+            <div><strong>${escapeHtml(displayName)}</strong>${privateBadge}</div>
+            ${addressBlock}
             <div class="muted small">${escapeHtml(areaText)}${device.missing ? ' · <span class="badge warn">not currently visible</span>' : ""}</div>
             <div class="muted small" title="${escapeHtml(scannerTitle)}">RSSI ${escapeHtml(rssi)} · best ${escapeHtml(bestRssi)} · seen ${seenCount}× · last seen ${escapeHtml(formatAge(device.last_seen))}</div>
           </div>
           <div>
             <label class="field">Assigned profile
-              <select data-ble-assign="${escapeHtml(device.address)}">
+              <select data-ble-assign="${escapeHtml(device.address)}" title="${escapeHtml(canonicalTitle)}">
                 ${optionsFor(profileIndex, profileIndex)}
               </select>
             </label>
           </div>
           <div>
             <label class="inline small">
-              <input type="checkbox" data-ble-main="${escapeHtml(device.address)}" ${assignment && assignment.device.main ? "checked" : ""} ${assignment ? "" : "disabled"}>
+              <input type="checkbox" data-ble-main="${escapeHtml(device.address)}" title="${escapeHtml(canonicalTitle)}" ${assignment && assignment.device.main ? "checked" : ""} ${assignment ? "" : "disabled"}>
               Main
             </label>
             ${assignment ? `<div class="small muted" style="margin-top:4px"><span class="profile-color-dot" style="background:${escapeHtml(color)}"></span> ${escapeHtml(assignment.profile.name || assignment.profile.id)}</div>` : ""}
@@ -2371,6 +2442,7 @@ class PrismPanel extends HTMLElement {
       <div class="card">
         <h3>BLE filtering</h3>
         <p class="hint">Filter noisy Bluetooth advertisements. Devices weaker than min RSSI are ignored; devices need at least min seen advertisements to appear; sightings expire after the retention period.</p>
+        <p class="hint">Devices configured with Home Assistant's Private BLE Device integration (Apple Watch/iPhone rotating addresses) are resolved to one stable identity using their IRK and current device_tracker <code>current_address</code> attribute. If the tracker is unavailable or has no current address it is not mapped; rename the HA device or config entry for a clean name.</p>
         <div class="row">
           <label class="field grow">Min RSSI (dBm)
             <input type="number" data-setting="ble_min_rssi" value="${escapeHtml(numberValue(settings.ble_min_rssi))}" step="1">
