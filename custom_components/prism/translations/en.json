@@ -1,0 +1,14 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up PRISM",
+        "description": "PRISM adds a sidebar panel for room presence tracking from radar sensors and Bluetooth devices. Rooms, profiles, and settings are configured inside the PRISM panel."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "PRISM is already configured. Only one instance is supported.",
+      "already_configured": "PRISM is already configured."
+    }
+  }
+}
