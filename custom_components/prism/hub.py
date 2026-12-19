@@ -38,7 +38,7 @@ from .const import (
     VERSION,
 )
 from .core.ble_store import BleDeviceStore
-from .core.profiles import label_targets
+from .core.profiles import label_targets, update_profile_memory
 from .core.radar import (
     build_sensor_observations,
     normalize_entity_prefix,
@@ -65,6 +65,7 @@ _BLE_ADV_AUX_CAP = _BLE_ADV_SUBSCRIPTION_CAP * 2
 _BLE_ADV_RETRY_SECONDS = 30.0
 _BLE_RECONCILE_INTERVAL_SECONDS = 30.0
 _MAC_CONNECTION_TYPES = {"mac", "bluetooth"}
+_BLUETOOTH_SCANNER_ENTRIES_CAP = 256
 _PRIVATE_BLE_DOMAIN = "private_ble_device"
 _PRIVATE_BLE_IDENTITY_TYPE = "private_ble_device"
 _PRIVATE_BLE_REFRESH_TTL_SECONDS = 5.0
@@ -149,13 +150,27 @@ def _is_generic_private_ble_name(value: Any) -> bool:
     return bool(re.match(r"^private ble device [0-9a-f]{6}$", lower))
 
 
+_MAC_BARE_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
+_MAC_SEPARATED_RE = re.compile(
+    r"^[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}$"
+)
+
+
 def _normalize_mac(value: Any) -> str:
-    """Return 12 uppercase hex characters when value looks like a MAC address."""
+    """Return 12 uppercase hex chars for standard MAC forms only.
+
+    Accepts a trimmed bare 12-hex address or six two-hex groups using a
+    consistent ``:`` or ``-`` separator. Arbitrary strings containing 12 hex
+    characters (for example ``proxy-111111111111``) are not MAC addresses and
+    normalize to an empty string so they cannot alias MAC-valued scanner keys.
+    """
     if not isinstance(value, str):
         return ""
-    cleaned = re.sub(r"[^0-9A-Fa-f]", "", value).upper()
-    if len(cleaned) == 12 and all(ch in "0123456789ABCDEF" for ch in cleaned):
-        return cleaned
+    text = value.strip()
+    if _MAC_BARE_RE.match(text):
+        return text.upper()
+    if _MAC_SEPARATED_RE.match(text):
+        return re.sub(r"[:-]", "", text).upper()
     return ""
 
 
@@ -192,6 +207,9 @@ class PrismHub:
         }
         self.tracking = TrackingStore()
         self.ble = BleDeviceStore()
+        self._profile_memory: dict[str, dict[str, Any]] = {}
+        self._profile_memory_prior: dict[str, dict[str, Any]] = {}
+        self._profile_memory_prior_ts: float | None = None
 
         self._radar_unsubs: dict[tuple[str, str], Callable[[], None]] = {}
         self._unsub_tick: Callable[[], None] | None = None
@@ -254,6 +272,9 @@ class PrismHub:
     async def async_start(self) -> None:
         """Load configuration, register HA hooks, and start timers."""
         self._stopped = False
+        self._profile_memory = {}
+        self._profile_memory_prior = {}
+        self._profile_memory_prior_ts = None
         self._invalidate_registry_caches()
         runtime = self.hass.data.get(DOMAIN)
         if isinstance(runtime, dict):
@@ -292,6 +313,9 @@ class PrismHub:
     async def async_stop(self) -> None:
         """Cancel listeners/timers, cleanup Bluetooth, and remove the panel."""
         self._stopped = True
+        self._profile_memory.clear()
+        self._profile_memory_prior = {}
+        self._profile_memory_prior_ts = None
         if self._unsub_tick is not None:
             _safe_unsub(self._unsub_tick)
             self._unsub_tick = None
@@ -514,6 +538,8 @@ class PrismHub:
 
         lookup: dict[str, dict[str, str | None]] = {
             "mac": {},
+            "bluetooth_sources": {},
+            "bluetooth_source_names": {},
             "identifiers": {},
             "device_ids": {},
             "config_entries": {},
@@ -582,8 +608,105 @@ class PrismHub:
             lookup["config_entries"][entry_key] = (
                 next(iter(areas)) if len(areas) == 1 else None
             )
+
+        # HA Bluetooth scanner config entries (one per remote scanner/proxy)
+        # carry the scanner's advertised source alongside source_device_id /
+        # source_config_entry_id. ESPHome BLE proxy source MACs often differ
+        # from the device's Wi-Fi/network MAC, so map them explicitly. MAC
+        # scanner tokens and non-MAC source names live in separate namespaces
+        # so an arbitrary source name can never alias a MAC key.
+        for entry in self._bluetooth_scanner_entries():
+            try:
+                data = _field(entry, "data")
+                if not isinstance(data, Mapping):
+                    continue
+                area_id: str | None = None
+                source_device_id = data.get("source_device_id")
+                if source_device_id:
+                    mapped = lookup["device_ids"].get(
+                        str(source_device_id).strip().upper()
+                    )
+                    if mapped:
+                        area_id = str(mapped)
+                if not area_id:
+                    source_entry_id = data.get("source_config_entry_id")
+                    if source_entry_id:
+                        mapped = lookup["config_entries"].get(
+                            str(source_entry_id).strip().upper()
+                        )
+                        if mapped:
+                            area_id = str(mapped)
+                if not area_id:
+                    continue
+                unique_id = _field(entry, "unique_id")
+                source = data.get("source")
+                for candidate in (unique_id, source):
+                    if not isinstance(candidate, str) or not candidate.strip():
+                        continue
+                    mac = _normalize_mac(candidate)
+                    if mac:
+                        _add_unique_mapping(
+                            lookup["bluetooth_sources"], mac, area_id
+                        )
+                    else:
+                        _add_unique_mapping(
+                            lookup["bluetooth_source_names"],
+                            candidate.strip().upper(),
+                            area_id,
+                        )
+            except Exception as err:
+                _LOGGER.debug(
+                    "Skipping malformed Bluetooth scanner config entry: %s", err
+                )
+                continue
+
         self._scanner_lookup_cache = (now, lookup)
         return lookup
+
+    def _bluetooth_scanner_entries(self) -> list[Any]:
+        """Return HA ``bluetooth`` config entries defensively, sorted."""
+        try:
+            config_entries = getattr(self.hass, "config_entries", None)
+            async_entries = (
+                getattr(config_entries, "async_entries", None)
+                if config_entries is not None
+                else None
+            )
+        except Exception as err:
+            _LOGGER.debug("Could not access config entries API: %s", err)
+            return []
+        if not callable(async_entries):
+            return []
+        try:
+            try:
+                entries = async_entries("bluetooth")
+            except TypeError:
+                entries = async_entries(domain="bluetooth")
+        except Exception as err:
+            _LOGGER.debug("Could not read Bluetooth config entries: %s", err)
+            return []
+        if entries is None or isinstance(entries, (str, bytes, Mapping)):
+            return []
+        try:
+            result = list(entries)
+        except Exception:
+            return []
+
+        keyed_entries: list[tuple[str, Any]] = []
+        for entry in result:
+            try:
+                entry_id = str(_field(entry, "entry_id") or "")
+            except Exception as err:
+                _LOGGER.debug(
+                    "Skipping malformed Bluetooth scanner entry: %s", err
+                )
+                continue
+            keyed_entries.append((entry_id, entry))
+        keyed_entries.sort(key=lambda item: item[0])
+        return [
+            entry
+            for _entry_id, entry in keyed_entries[:_BLUETOOTH_SCANNER_ENTRIES_CAP]
+        ]
 
     def _resolve_scanner_area(
         self,
@@ -594,15 +717,25 @@ class PrismHub:
             return ""
         normalized = source.strip().upper()
 
+        mac = _normalize_mac(source)
         overrides = self.data["settings"].get("scanner_area_overrides") or {}
         if isinstance(overrides, Mapping):
             for key, area_id in overrides.items():
-                if str(key).strip().upper() == normalized and str(area_id).strip():
+                key_text = str(key).strip().upper()
+                key_mac = _normalize_mac(key)
+                if (
+                    (key_text == normalized or (mac and key_mac == mac))
+                    and str(area_id).strip()
+                ):
                     return str(area_id).strip()
 
         lookup = self._scanner_lookup() if lookup is None else lookup
-        mac = _normalize_mac(source)
         for candidate_map, key in (
+            (lookup.get("bluetooth_sources", {}), mac),
+            (
+                lookup.get("bluetooth_source_names", {}),
+                "" if mac else normalized,
+            ),
             (lookup.get("mac", {}), mac),
             (lookup.get("identifiers", {}), normalized),
             (lookup.get("device_ids", {}), normalized),
@@ -610,9 +743,9 @@ class PrismHub:
         ):
             if not key:
                 continue
-            area_id = candidate_map.get(key)
-            if area_id:
-                return str(area_id)
+            if key in candidate_map:
+                area_id = candidate_map.get(key)
+                return str(area_id) if area_id else ""
         return ""
 
     # ------------------------------------------------------------------
@@ -1766,12 +1899,30 @@ class PrismHub:
         lookup = self._scanner_lookup()
         area_names = self._area_name_map()
         devices = self._enrich_ble_devices(now_ts, lookup, area_names)
+        # Repeated builds at the exact same timestamp (for example bootstrap
+        # followed by publish) reuse the same prior memory snapshot so
+        # continuity bonuses are not re-applied against freshly updated memory.
+        if self._profile_memory_prior_ts != now_ts:
+            self._profile_memory_prior = copy.deepcopy(self._profile_memory)
+            self._profile_memory_prior_ts = now_ts
         labeled_targets = label_targets(
             base["global_targets"],
             devices,
             self.data["rooms"],
             self.data["profiles"],
             now_ts,
+            previous_assignments=self._profile_memory_prior,
+        )
+        valid_profile_ids = {
+            str(profile.get("id"))
+            for profile in self.data["profiles"]
+            if profile.get("id")
+        }
+        self._profile_memory = update_profile_memory(
+            labeled_targets,
+            self._profile_memory,
+            now_ts,
+            valid_profile_ids=valid_profile_ids,
         )
         return {
             "updated_at": base["updated_at"],
@@ -2044,8 +2195,37 @@ class PrismHub:
             self._publish_state(now)
             return copy.deepcopy(rooms)
 
+    @staticmethod
+    def _profile_device_signatures(
+        profiles: Any,
+    ) -> dict[str, tuple[tuple[str, bool], ...]]:
+        signatures: dict[str, tuple[tuple[str, bool], ...]] = {}
+        if not isinstance(profiles, list):
+            return signatures
+        for profile in profiles:
+            if not isinstance(profile, Mapping):
+                continue
+            profile_id = str(profile.get("id") or "")
+            if not profile_id:
+                continue
+            devices = profile.get("devices") or []
+            entries = []
+            if isinstance(devices, (list, tuple)):
+                for device in devices:
+                    if not isinstance(device, Mapping):
+                        continue
+                    entries.append(
+                        (
+                            str(device.get("address", "")).strip().upper(),
+                            bool(device.get("main")),
+                        )
+                    )
+            signatures[profile_id] = tuple(sorted(entries))
+        return signatures
+
     async def async_save_profiles(self, profiles_raw: Any) -> list[dict[str, Any]]:
         async with self._save_lock:
+            old_signatures = self._profile_device_signatures(self.data["profiles"])
             profiles = validate_profiles(profiles_raw)
             await self._async_persist_snapshot(
                 {
@@ -2055,6 +2235,12 @@ class PrismHub:
                 }
             )
             self.data["profiles"] = profiles
+            new_signatures = self._profile_device_signatures(profiles)
+            for profile_id in list(self._profile_memory):
+                if new_signatures.get(profile_id) != old_signatures.get(profile_id):
+                    self._profile_memory.pop(profile_id, None)
+            self._profile_memory_prior = copy.deepcopy(self._profile_memory)
+            self._profile_memory_prior_ts = None
             self._bump_config_revision()
             self._publish_state(time.time())
             return copy.deepcopy(profiles)

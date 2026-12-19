@@ -2260,6 +2260,932 @@ class HubMockRegressionTests(unittest.IsolatedAsyncioTestCase):
             {"SCAN-1": "office"},
         )
 
+    async def test_scanner_mapping_uses_bluetooth_config_entries_and_cache(self):
+        devices = {
+            "ep_office": SimpleNamespace(
+                id="ep_office",
+                area_id="office",
+                connections={("mac", "11:22:33:44:55:66")},
+                identifiers={("esphome", "ep-office")},
+                config_entry_id="esphome_office",
+            ),
+            "ep_hall": SimpleNamespace(
+                id="ep_hall",
+                area_id="hall",
+                connections={("mac", "66:55:44:33:22:11")},
+                identifiers={("esphome", "ep-hall")},
+                config_entry_id="esphome_hall",
+            ),
+            "ambig_office": SimpleNamespace(
+                id="ambig_office",
+                area_id="office",
+                connections=set(),
+                identifiers=set(),
+                config_entry_id="esphome_shared",
+            ),
+            "ambig_hall": SimpleNamespace(
+                id="ambig_hall",
+                area_id="hall",
+                connections=set(),
+                identifiers=set(),
+                config_entry_id="esphome_shared",
+            ),
+            "no_area": SimpleNamespace(
+                id="no_area",
+                area_id=None,
+                connections=set(),
+                identifiers=set(),
+                config_entry_id="esphome_no_area",
+            ),
+        }
+        self.hass._device_registry = SimpleNamespace(
+            devices=devices, async_get=lambda device_id: devices.get(device_id)
+        )
+        entries = [
+            # Bluetooth proxy scanner MAC (AA:BB...) differs from the device's
+            # Wi-Fi/network MAC (11:22...); source_device_id is authoritative.
+            SimpleNamespace(
+                entry_id="bt_office",
+                domain="bluetooth",
+                unique_id="AA:BB:CC:DD:EE:FF",
+                data={
+                    "source": "AA:BB:CC:DD:EE:FF",
+                    "source_device_id": "ep_office",
+                    "source_config_entry_id": "esphome_hall",
+                    "source_domain": "esphome",
+                    "source_model": "Everything Presence Pro",
+                },
+            ),
+            # No source_device_id -> unambiguous source_config_entry_id.
+            SimpleNamespace(
+                entry_id="bt_fallback",
+                domain="bluetooth",
+                unique_id="proxy-fallback",
+                data={
+                    "source": "proxy-fallback",
+                    "source_config_entry_id": "esphome_hall",
+                },
+            ),
+            # source_device_id has no area and shared config entry is ambiguous.
+            SimpleNamespace(
+                entry_id="bt_ambiguous",
+                domain="bluetooth",
+                unique_id="proxy-ambiguous",
+                data={
+                    "source": "proxy-ambiguous",
+                    "source_device_id": "no_area",
+                    "source_config_entry_id": "esphome_shared",
+                },
+            ),
+            # Missing metadata stays unmapped for explicit overrides.
+            SimpleNamespace(
+                entry_id="bt_missing",
+                domain="bluetooth",
+                unique_id="proxy-missing",
+                data={
+                    "source": "proxy-missing",
+                    "source_device_id": "unknown-device",
+                    "source_config_entry_id": "unknown-entry",
+                },
+            ),
+        ]
+        calls: list[str] = []
+
+        def async_entries(domain):
+            calls.append(domain)
+            if domain == "bluetooth":
+                return list(entries)
+            return []
+
+        self.hass.config_entries = SimpleNamespace(async_entries=async_entries)
+        self.hub._invalidate_registry_caches()
+        current = [20000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            lookup = self.hub._scanner_lookup()
+            self.assertEqual(calls.count("bluetooth"), 1)
+            self.assertEqual(
+                lookup["bluetooth_sources"]["AABBCCDDEEFF"], "office"
+            )
+            # Casing/separators normalize to the same scanner source.
+            self.assertEqual(
+                self.hub._resolve_scanner_area("aa-bb-cc-dd-ee-ff", lookup),
+                "office",
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("AA:BB:CC:DD:EE:FF", lookup),
+                "office",
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("PROXY-FALLBACK", lookup), "hall"
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("proxy-ambiguous", lookup), ""
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("proxy-missing", lookup), ""
+            )
+            # Cached within TTL (no repeated config-entry reads).
+            self.assertEqual(
+                self.hub._resolve_scanner_area("AA:BB:CC:DD:EE:FF"), "office"
+            )
+            self.assertEqual(calls.count("bluetooth"), 1)
+
+            # New scanner entry appears; cached lookup stays stale until TTL.
+            entries.append(
+                SimpleNamespace(
+                    entry_id="bt_new",
+                    domain="bluetooth",
+                    unique_id="NEW-PROXY",
+                    data={
+                        "source": "NEW-PROXY",
+                        "source_config_entry_id": "esphome_hall",
+                    },
+                )
+            )
+            current[0] += self.hub_module._AREA_CACHE_TTL_SECONDS + 0.1
+            lookup = self.hub._scanner_lookup()
+            self.assertEqual(calls.count("bluetooth"), 2)
+            self.assertEqual(
+                self.hub._resolve_scanner_area("new-proxy", lookup), "hall"
+            )
+            self.hub._invalidate_registry_caches()
+            self.assertIsNone(self.hub._scanner_lookup_cache)
+
+        # Explicit settings override wins over auto-mapped Bluetooth source.
+        await self.hub.async_save_settings(
+            {"scanner_area_overrides": {"AA:BB:CC:DD:EE:FF": "hall"}}
+        )
+        self.assertEqual(
+            self.hub._resolve_scanner_area("aa-bb-cc-dd-ee-ff"), "hall"
+        )
+
+        # Config-entry API failures/missing APIs are defensive.
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: (_ for _ in ()).throw(
+                RuntimeError("config entries unavailable")
+            )
+        )
+        self.hub._invalidate_registry_caches()
+        lookup = self.hub._scanner_lookup(force=True)
+        self.assertEqual(lookup["bluetooth_sources"], {})
+        self.assertEqual(
+            self.hub._resolve_scanner_area("11-22-33-44-55-66", lookup), "office"
+        )
+        del self.hass.config_entries
+        self.hub._invalidate_registry_caches()
+        self.assertEqual(
+            self.hub._resolve_scanner_area("11-22-33-44-55-66"), "office"
+        )
+
+    async def test_profile_continuity_memory_and_idempotent_build(self):
+        from custom_components.prism.core.profiles import (
+            PROFILE_CONTINUITY_GRACE_SECONDS,
+        )
+
+        address = "AA:BB:CC:DD:EE:71"
+        current = [3000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            self._set_valid_radar()
+            await self.hub.async_save_rooms(ROOM_CONFIG)
+            await self.hub.async_save_settings(
+                {"scanner_area_overrides": {"SCAN-1": "office"}}
+            )
+            await self.hub.async_save_profiles(
+                [
+                    {
+                        "id": "alice",
+                        "name": "Alice",
+                        "color": "#112233",
+                        "devices": [
+                            {"address": address, "name": "Phone", "main": True}
+                        ],
+                    }
+                ]
+            )
+            discovery = self.hass.ble_discovery[0]
+            discovery(
+                SimpleNamespace(
+                    address=address, name="Phone", rssi=-60, source="SCAN-1"
+                ),
+                None,
+            )
+            self.hass.ble_adv[address](
+                SimpleNamespace(
+                    address=address, name="Phone", rssi=-61, source="SCAN-1"
+                )
+            )
+            self.hub._refresh_all_sensors(current[0], publish=False)
+            state = self.hub.build_state_payload(current[0])
+            target = next(iter(state["global_targets"].values()))
+            self.assertEqual(target["profile_id"], "alice")
+            target_id = target["id"]
+            memory = self.hub._profile_memory
+            self.assertEqual(memory["alice"]["target_id"], target_id)
+            self.assertEqual(memory["alice"]["last_assigned_ts"], current[0])
+            self.assertEqual(memory["alice"]["updated_ts"], current[0])
+            self.assertEqual(memory["alice"]["in_room"], "office")
+
+            # Same-timestamp repeated build (bootstrap + publish) is idempotent:
+            # same labels/evidence/confidence and memory, no compounded bonus.
+            state_repeat = self.hub.build_state_payload(current[0])
+            target_repeat = state_repeat["global_targets"][target_id]
+            self.assertEqual(target_repeat["profile_id"], "alice")
+            self.assertEqual(
+                target_repeat["profile_confidence"], target["profile_confidence"]
+            )
+            self.assertEqual(
+                target_repeat["profile_evidence"], target["profile_evidence"]
+            )
+            self.assertLessEqual(target_repeat["profile_confidence"], 1.0)
+            self.assertEqual(self.hub._profile_memory, memory)
+
+            # Next timestamp applies continuity for the same target.
+            current[0] = 3001.0
+            later = self.hub.build_state_payload(current[0])
+            later_target = later["global_targets"][target_id]
+            self.assertEqual(later_target["profile_id"], "alice")
+            continuity = later_target["profile_evidence"]["continuity"]
+            self.assertIsNotNone(continuity)
+            self.assertTrue(continuity["applied"])
+            self.assertEqual(continuity["match"], "same_target")
+            self.assertGreater(continuity["score_multiplier"], 1.0)
+            self.assertLessEqual(later_target["profile_confidence"], 1.0)
+
+            # Continuity debug/confidence churn is excluded from stable
+            # broadcast signatures.
+            sig_later = self.hub._stable_state_signature(later)
+            current[0] = 3002.0
+            later2 = self.hub.build_state_payload(current[0])
+            self.assertEqual(
+                self.hub._stable_state_signature(later2), sig_later
+            )
+
+            # Evidence disappearing removes the label (no resurrection) while
+            # memory is kept briefly with the last successful timestamp.
+            self.hub.ble.devices.clear()
+            current[0] = 3002.5
+            no_evidence = self.hub.build_state_payload(current[0])
+            no_target = no_evidence["global_targets"][target_id]
+            self.assertIsNone(no_target["profile_id"])
+            self.assertIn("alice", self.hub._profile_memory)
+            self.assertEqual(
+                self.hub._profile_memory["alice"]["last_assigned_ts"], 3002.0
+            )
+
+            current[0] = 3002.0 + PROFILE_CONTINUITY_GRACE_SECONDS + 1.0
+            expired = self.hub.build_state_payload(current[0])
+            self.assertIsNone(expired["global_targets"][target_id]["profile_id"])
+            self.assertEqual(self.hub._profile_memory, {})
+
+    async def test_profile_deleted_prunes_memory_and_label(self):
+        address = "AA:BB:CC:DD:EE:72"
+        current = [4000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            self._set_valid_radar()
+            await self.hub.async_save_rooms(ROOM_CONFIG)
+            await self.hub.async_save_settings(
+                {"scanner_area_overrides": {"SCAN-1": "office"}}
+            )
+            profile = {
+                "id": "alice",
+                "name": "Alice",
+                "color": "#112233",
+                "devices": [{"address": address, "name": "Phone", "main": True}],
+            }
+            await self.hub.async_save_profiles([profile])
+            self.hass.ble_discovery[0](
+                SimpleNamespace(
+                    address=address, name="Phone", rssi=-60, source="SCAN-1"
+                ),
+                None,
+            )
+            self.hass.ble_adv[address](
+                SimpleNamespace(
+                    address=address, name="Phone", rssi=-61, source="SCAN-1"
+                )
+            )
+            self.hub._refresh_all_sensors(current[0], publish=False)
+            state = self.hub.build_state_payload(current[0])
+            target = next(iter(state["global_targets"].values()))
+            self.assertEqual(target["profile_id"], "alice")
+            self.assertIn("alice", self.hub._profile_memory)
+
+            await self.hub.async_save_profiles([])
+            self.assertEqual(self.hub._profile_memory, {})
+            deleted = self.hub.build_state_payload(current[0] + 0.1)
+            target = next(iter(deleted["global_targets"].values()))
+            self.assertIsNone(target["profile_id"])
+            self.assertIsNone(target["profile_name"])
+            self.assertIsNone(target["profile_evidence"])
+
+            # Hub stop resets in-memory continuity too.
+            self.hub._profile_memory["alice"] = {
+                "target_id": target["id"],
+                "x": target["x"],
+                "y": target["y"],
+                "in_room": "office",
+                "last_assigned_ts": current[0],
+            }
+            await self.hub.async_stop()
+            self.assertEqual(self.hub._profile_memory, {})
+
+    async def test_profile_device_change_prunes_memory_and_labels(self):
+        address = "AA:BB:CC:DD:EE:73"
+        other_address = "AA:BB:CC:DD:EE:74"
+        current = [5000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            self._set_valid_radar()
+            await self.hub.async_save_rooms(ROOM_CONFIG)
+            await self.hub.async_save_settings(
+                {"scanner_area_overrides": {"SCAN-1": "office"}}
+            )
+            profile = {
+                "id": "alice",
+                "name": "Alice",
+                "color": "#112233",
+                "devices": [{"address": address, "name": "Phone", "main": True}],
+            }
+            await self.hub.async_save_profiles([profile])
+            self.hass.ble_discovery[0](
+                SimpleNamespace(
+                    address=address, name="Phone", rssi=-60, source="SCAN-1"
+                ),
+                None,
+            )
+            self.hass.ble_adv[address](
+                SimpleNamespace(
+                    address=address, name="Phone", rssi=-61, source="SCAN-1"
+                )
+            )
+            self.hub._refresh_all_sensors(current[0], publish=False)
+            state = self.hub.build_state_payload(current[0])
+            target = next(iter(state["global_targets"].values()))
+            self.assertEqual(target["profile_id"], "alice")
+            self.assertIn("alice", self.hub._profile_memory)
+
+            # Same profile ID but changed device assignment (and main flag)
+            # must clear continuity memory/label immediately.
+            await self.hub.async_save_profiles(
+                [
+                    {
+                        "id": "alice",
+                        "name": "Alice",
+                        "color": "#112233",
+                        "devices": [
+                            {
+                                "address": other_address,
+                                "name": "Other",
+                                "main": True,
+                            }
+                        ],
+                    }
+                ]
+            )
+            self.assertEqual(self.hub._profile_memory, {})
+            cleared = self.hub.build_state_payload(current[0] + 0.1)
+            cleared_target = next(iter(cleared["global_targets"].values()))
+            self.assertIsNone(cleared_target["profile_id"])
+            self.assertIsNone(cleared_target["profile_evidence"])
+
+            # Changing only main->secondary for the same address also clears.
+            await self.hub.async_save_profiles(
+                [
+                    {
+                        "id": "alice",
+                        "name": "Alice",
+                        "color": "#112233",
+                        "devices": [
+                            {"address": address, "name": "Phone", "main": True}
+                        ],
+                    }
+                ]
+            )
+            current[0] = 5001.0
+            self.hub.build_state_payload(current[0])
+            self.assertIn("alice", self.hub._profile_memory)
+            # Remove BLE evidence so the post-save publish cannot immediately
+            # re-label; if save failed to prune memory it would be retained
+            # within the grace window instead of becoming empty.
+            self.hub.ble.devices.clear()
+            await self.hub.async_save_profiles(
+                [
+                    {
+                        "id": "alice",
+                        "name": "Alice",
+                        "color": "#112233",
+                        "devices": [
+                            {"address": address, "name": "Phone", "main": False}
+                        ],
+                    }
+                ]
+            )
+            self.assertEqual(self.hub._profile_memory, {})
+
+    async def test_restart_resets_profile_memory(self):
+        self.hub._profile_memory["alice"] = {
+            "target_id": "gt_1",
+            "x": 0,
+            "y": 0,
+            "in_room": "office",
+            "last_assigned_ts": 1.0,
+        }
+        await self.hub.async_stop()
+        self.assertEqual(self.hub._profile_memory, {})
+        self.assertEqual(self.hub._profile_memory_prior, {})
+        self.hub._profile_memory["alice"] = {
+            "target_id": "gt_1",
+            "x": 0,
+            "y": 0,
+            "in_room": "office",
+            "last_assigned_ts": 1.0,
+        }
+        await self.hub.async_start()
+        self.assertEqual(self.hub._profile_memory, {})
+        self.assertEqual(self.hub._profile_memory_prior, {})
+
+    async def test_publish_state_signature_avoids_tick_storm_and_tracks_labels(self):
+        address = "AA:BB:CC:DD:EE:75"
+        current = [6000.0]
+        events: list[dict] = []
+        unsub = self.hub.add_state_listener(events.append)
+        try:
+            with mock.patch.object(
+                self.hub_module.time, "time", side_effect=lambda: current[0]
+            ):
+                self._set_valid_radar()
+                await self.hub.async_save_rooms(ROOM_CONFIG)
+                await self.hub.async_save_settings(
+                    {"scanner_area_overrides": {"SCAN-1": "office"}}
+                )
+                await self.hub.async_save_profiles(
+                    [
+                        {
+                            "id": "alice",
+                            "name": "Alice",
+                            "color": "#112233",
+                            "devices": [
+                                {
+                                    "address": address,
+                                    "name": "Phone",
+                                    "main": True,
+                                }
+                            ],
+                        }
+                    ]
+                )
+                self.hass.ble_discovery[0](
+                    SimpleNamespace(
+                        address=address, name="Phone", rssi=-60, source="SCAN-1"
+                    ),
+                    None,
+                )
+                self.hass.ble_adv[address](
+                    SimpleNamespace(
+                        address=address, name="Phone", rssi=-61, source="SCAN-1"
+                    )
+                )
+                self.hub._refresh_all_sensors(current[0], publish=False)
+                self.hub._publish_state(current[0], force=True)
+                self.assertTrue(events)
+                target_id = next(iter(events[-1]["global_targets"]))
+                self.assertEqual(
+                    events[-1]["global_targets"][target_id]["profile_id"],
+                    "alice",
+                )
+                baseline_count = len(events)
+                # Steady ticks update continuity memory/debug but must not
+                # broadcast because the stable signature is unchanged.
+                for step in range(1, 6):
+                    current[0] = 6000.0 + step * 0.5
+                    self.hub._refresh_all_sensors(current[0], publish=False)
+                    self.hub._publish_state(current[0])
+                self.assertEqual(len(events), baseline_count)
+
+                # Label evidence disappearing is a real stable change.
+                self.hub.ble.devices.clear()
+                current[0] = 6003.0
+                self.hub._refresh_all_sensors(current[0], publish=False)
+                self.hub._publish_state(current[0])
+                self.assertEqual(len(events), baseline_count + 1)
+                last_target = events[-1]["global_targets"][target_id]
+                self.assertIsNone(last_target["profile_id"])
+                self.assertIsNone(last_target["profile_evidence"])
+        finally:
+            unsub()
+
+    async def test_scanner_mapping_bt_entry_edge_cases_and_settings_cache(self):
+        class StrictRegistryView:
+            def __init__(self, values):
+                self._values = list(values)
+
+            def __iter__(self):
+                return iter(self._values)
+
+            @property
+            def items(self):
+                raise AssertionError("deprecated registry view.items accessed")
+
+            @property
+            def values(self):
+                raise AssertionError("deprecated registry view.values accessed")
+
+        class StrictDevice:
+            def __init__(self, dev_id, area_id, entry_id):
+                self.id = dev_id
+                self.area_id = area_id
+                self.connections = set()
+                self.identifiers = set()
+                self.config_entry_id = entry_id
+
+            @property
+            def config_entries(self):
+                raise AssertionError("deprecated device.config_entries accessed")
+
+        devices = StrictRegistryView(
+            [
+                StrictDevice("dev_office", "office", "esphome_office"),
+                StrictDevice("dev_hall", "hall", "esphome_hall"),
+            ]
+        )
+        self.hass._device_registry = SimpleNamespace(
+            devices=devices,
+            async_get=lambda device_id: next(
+                (d for d in devices if d.id == device_id), None
+            ),
+        )
+        entries = [
+            # Invalid source_device_id falls back to unambiguous config entry.
+            SimpleNamespace(
+                entry_id="bt_fallback",
+                unique_id="PROXY-FALLBACK",
+                data={
+                    "source": "PROXY-FALLBACK",
+                    "source_device_id": "missing-device",
+                    "source_config_entry_id": "esphome_hall",
+                },
+            ),
+            # Non-MAC unique_id with source-only metadata.
+            SimpleNamespace(
+                entry_id="bt_source_only",
+                unique_id=None,
+                data={
+                    "source": "SOURCE-ONLY",
+                    "source_config_entry_id": "esphome_office",
+                },
+            ),
+            # Duplicate scanner token across entries maps ambiguously.
+            SimpleNamespace(
+                entry_id="bt_collide_a",
+                unique_id="COLLIDE",
+                data={
+                    "source_config_entry_id": "esphome_office",
+                },
+            ),
+            SimpleNamespace(
+                entry_id="bt_collide_b",
+                unique_id="collide",
+                data={
+                    "source_config_entry_id": "esphome_hall",
+                },
+            ),
+            # Malformed data shapes / missing keys are skipped.
+            SimpleNamespace(entry_id="bt_no_data", unique_id="NO-DATA", data=None),
+            SimpleNamespace(
+                entry_id="bt_list_data", unique_id="LIST-DATA", data=["bad"]
+            ),
+            SimpleNamespace(
+                entry_id="bt_empty_data", unique_id="EMPTY-DATA", data={}
+            ),
+        ]
+        entry_calls: list[tuple[tuple, dict]] = []
+
+        def keyword_only_entries(*args, **kwargs):
+            entry_calls.append((args, kwargs))
+            if args:
+                raise TypeError("domain must be keyword")
+            if kwargs.get("domain") != "bluetooth":
+                return []
+            return list(entries)
+
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=keyword_only_entries
+        )
+        self.hub._invalidate_registry_caches()
+        current = [21000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            lookup = self.hub._scanner_lookup()
+            self.assertTrue(
+                any(
+                    not args and kwargs.get("domain") == "bluetooth"
+                    for args, kwargs in entry_calls
+                )
+            )
+            self.assertEqual(
+                lookup["bluetooth_source_names"]["PROXY-FALLBACK"], "hall"
+            )
+            self.assertEqual(
+                lookup["bluetooth_source_names"]["SOURCE-ONLY"], "office"
+            )
+            self.assertIsNone(lookup["bluetooth_source_names"]["COLLIDE"])
+            self.assertNotIn("NO-DATA", lookup["bluetooth_source_names"])
+            self.assertNotIn("LIST-DATA", lookup["bluetooth_source_names"])
+            self.assertNotIn("EMPTY-DATA", lookup["bluetooth_source_names"])
+            self.assertEqual(lookup["bluetooth_sources"], {})
+            self.assertEqual(
+                self.hub._resolve_scanner_area("proxy-fallback", lookup), "hall"
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("source-only", lookup), "office"
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("collide", lookup), ""
+            )
+            self.assertEqual(self.hub._resolve_scanner_area("no-data", lookup), "")
+
+            # A new BT entry appears without advancing the clock; saving
+            # settings invalidates the cached lookup so it resolves immediately.
+            entries.append(
+                SimpleNamespace(
+                    entry_id="bt_new",
+                    unique_id="NEW-SCANNER",
+                    data={"source_config_entry_id": "esphome_hall"},
+                )
+            )
+            self.assertEqual(self.hub._resolve_scanner_area("NEW-SCANNER"), "")
+            await self.hub.async_save_settings({})
+            self.assertEqual(
+                self.hub._resolve_scanner_area("NEW-SCANNER"), "hall"
+            )
+
+            # Override keys are MAC-normalized against separator/case variants.
+            await self.hub.async_save_settings(
+                {
+                    "scanner_area_overrides": {
+                        "aa-bb-cc-dd-ee-ff": "hall"
+                    }
+                }
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("AA:BB:CC:DD:EE:FF"), "hall"
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area("aabbccddeeff"), "hall"
+            )
+
+    async def test_scanner_mac_normalization_strict_and_namespaces(self):
+        devices = {
+            "dev_mac": SimpleNamespace(
+                id="dev_mac",
+                area_id="hall",
+                connections={("mac", "11:22:33:44:55:66")},
+                identifiers=set(),
+                config_entry_id=None,
+            ),
+            "dev_proxy": SimpleNamespace(
+                id="dev_proxy",
+                area_id="office",
+                connections=set(),
+                identifiers=set(),
+                config_entry_id="esphome_proxy",
+            ),
+        }
+        self.hass._device_registry = SimpleNamespace(
+            devices=devices, async_get=lambda device_id: devices.get(device_id)
+        )
+        entries = [
+            SimpleNamespace(
+                entry_id="bt_proxy_name",
+                unique_id="proxy-112233445566",
+                data={
+                    "source": "proxy-112233445566",
+                    "source_config_entry_id": "esphome_proxy",
+                },
+            )
+        ]
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: list(entries)
+            if domain == "bluetooth"
+            else []
+        )
+        self.hub._invalidate_registry_caches()
+        lookup = self.hub._scanner_lookup(force=True)
+        # MAC token and non-MAC source name stay in separate namespaces.
+        self.assertEqual(lookup["mac"]["112233445566"], "hall")
+        self.assertEqual(
+            lookup["bluetooth_source_names"]["PROXY-112233445566"], "office"
+        )
+        self.assertNotIn("PROXY-112233445566", lookup["bluetooth_sources"])
+        self.assertNotIn("112233445566", lookup["bluetooth_sources"])
+        self.assertEqual(
+            self.hub._resolve_scanner_area("11:22:33:44:55:66", lookup), "hall"
+        )
+        self.assertEqual(
+            self.hub._resolve_scanner_area("11-22-33-44-55-66", lookup), "hall"
+        )
+        self.assertEqual(
+            self.hub._resolve_scanner_area("112233445566", lookup), "hall"
+        )
+        # The arbitrary source name containing 12 hex chars must not alias
+        # the MAC-valued scanner mapping.
+        self.assertEqual(
+            self.hub._resolve_scanner_area("proxy-112233445566", lookup),
+            "office",
+        )
+
+        # Overrides match MAC variants but a MAC override must not alias a
+        # non-MAC source name that merely contains 12 hex characters.
+        await self.hub.async_save_settings(
+            {"scanner_area_overrides": {"112233445566": "hall"}}
+        )
+        self.assertEqual(
+            self.hub._resolve_scanner_area("11:22:33:44:55:66"), "hall"
+        )
+        self.assertEqual(
+            self.hub._resolve_scanner_area("proxy-112233445566"), "office"
+        )
+
+        # Strict MAC forms only.
+        normalize = self.hub_module._normalize_mac
+        for raw in (
+            "112233445566",
+            " 112233445566 ",
+            "11:22:33:44:55:66",
+            "aa-bb-cc-dd-ee-ff",
+            "AA:BB:CC:DD:EE:FF",
+        ):
+            self.assertRegex(normalize(raw), r"^[0-9A-F]{12}$", msg=repr(raw))
+        for raw in (
+            None,
+            123,
+            "",
+            "proxy-112233445566",
+            "prefix112233445566",
+            "112233445566suffix",
+            "11:22-33:44:55:66",
+            "11:22:33:44:55:66:77",
+            "11 22 33 44 55 66",
+            "11:22:33:44:55",
+        ):
+            self.assertEqual(normalize(raw), "", msg=repr(raw))
+
+    async def test_scanner_mapping_skips_malformed_entry_properties(self):
+        devices = {
+            "dev_office": SimpleNamespace(
+                id="dev_office",
+                area_id="office",
+                connections=set(),
+                identifiers=set(),
+                config_entry_id="esphome_office",
+            )
+        }
+        self.hass._device_registry = SimpleNamespace(
+            devices=devices, async_get=lambda device_id: devices.get(device_id)
+        )
+
+        class BadDataEntry:
+            entry_id = "bt_bad_data"
+
+            @property
+            def data(self):
+                raise RuntimeError("data exploded")
+
+            unique_id = "BAD-DATA"
+
+        class BadUniqueEntry:
+            entry_id = "bt_bad_unique"
+            data = {
+                "source": "BAD-UNIQUE",
+                "source_config_entry_id": "esphome_office",
+            }
+
+            @property
+            def unique_id(self):
+                raise RuntimeError("unique_id exploded")
+
+        class BadIdEntry:
+            @property
+            def entry_id(self):
+                raise RuntimeError("entry_id exploded")
+
+            unique_id = "BAD-ID"
+            data = {
+                "source": "BAD-ID",
+                "source_config_entry_id": "esphome_office",
+            }
+
+        class RaisingMapping(dict):
+            def get(self, key, default=None):
+                raise RuntimeError("mapping get exploded")
+
+        entries = [
+            BadDataEntry(),
+            BadUniqueEntry(),
+            BadIdEntry(),
+            SimpleNamespace(
+                entry_id="bt_bad_mapping",
+                unique_id="BAD-MAPPING",
+                data=RaisingMapping(
+                    {"source_config_entry_id": "esphome_office"}
+                ),
+            ),
+            SimpleNamespace(
+                entry_id="bt_good",
+                unique_id="GOOD-SCANNER",
+                data={
+                    "source": "GOOD-SCANNER",
+                    "source_config_entry_id": "esphome_office",
+                },
+            ),
+        ]
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: list(entries)
+            if domain == "bluetooth"
+            else []
+        )
+        self.hub._invalidate_registry_caches()
+        lookup = self.hub._scanner_lookup(force=True)
+        self.assertEqual(
+            lookup["bluetooth_source_names"].get("GOOD-SCANNER"), "office"
+        )
+        for bad in ("BAD-DATA", "BAD-UNIQUE", "BAD-ID", "BAD-MAPPING"):
+            self.assertNotIn(bad, lookup["bluetooth_source_names"])
+            self.assertEqual(self.hub._resolve_scanner_area(bad, lookup), "")
+
+    async def test_scanner_mapping_bluetooth_entries_are_capped(self):
+        cap = self.hub_module._BLUETOOTH_SCANNER_ENTRIES_CAP
+        self.assertGreater(cap, 0)
+        devices = [
+            SimpleNamespace(
+                id="ep_office",
+                area_id="office",
+                connections=set(),
+                identifiers=set(),
+                config_entry_id="esphome_office",
+            )
+        ]
+        self.hass._device_registry = SimpleNamespace(
+            devices=devices,
+            async_get=lambda device_id: next(
+                (d for d in devices if d.id == device_id), None
+            ),
+        )
+        entries = [
+            SimpleNamespace(
+                entry_id=f"bt_{index:04d}",
+                unique_id=f"SCAN-{index:04d}",
+                data={
+                    "source": f"SCAN-{index:04d}",
+                    "source_config_entry_id": "esphome_office",
+                },
+            )
+            for index in range(cap + 10)
+        ]
+        # Shuffled input must still deterministically retain the lowest
+        # entry_ids rather than whichever entries an async_entries() view
+        # happened to yield first.
+        entries = entries[::-1]
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: list(entries)
+            if domain == "bluetooth"
+            else []
+        )
+        self.hub._invalidate_registry_caches()
+        current = [22000.0]
+        with mock.patch.object(
+            self.hub_module.time, "time", side_effect=lambda: current[0]
+        ):
+            bounded_entries = self.hub._bluetooth_scanner_entries()
+            self.assertEqual(len(bounded_entries), cap)
+            self.assertEqual(
+                [entry.entry_id for entry in bounded_entries],
+                [f"bt_{index:04d}" for index in range(cap)],
+            )
+            lookup = self.hub._scanner_lookup()
+            sources = lookup["bluetooth_source_names"]
+            self.assertIn("SCAN-0000", sources)
+            self.assertIn(f"SCAN-{cap - 1:04d}", sources)
+            self.assertNotIn(f"SCAN-{cap:04d}", sources)
+            self.assertNotIn(f"SCAN-{cap + 9:04d}", sources)
+            self.assertEqual(
+                self.hub._resolve_scanner_area(
+                    f"SCAN-{cap - 1:04d}", lookup
+                ),
+                "office",
+            )
+            self.assertEqual(
+                self.hub._resolve_scanner_area(f"SCAN-{cap:04d}", lookup), ""
+            )
+
     async def test_ws_save_requires_admin_and_validates(self):
         before_rooms = copy.deepcopy(self.hub.data["rooms"])
         before_profiles = copy.deepcopy(self.hub.data["profiles"])
