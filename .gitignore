@@ -8,3 +8,5 @@ venv/
 .storage/
 .vscode/
 *.log
+
+dev-env/
